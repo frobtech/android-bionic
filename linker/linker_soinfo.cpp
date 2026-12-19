@@ -376,18 +376,29 @@ ElfW(Sym)* soinfo::find_symbol_by_address(const void* addr) {
   return is_gnu_hash() ? gnu_addr_lookup(addr) : elf_addr_lookup(addr);
 }
 
-static bool symbol_matches_soaddr(const ElfW(Sym)* sym, ElfW(Addr) soaddr) {
+static bool symbol_matches_soaddr(const ElfW(Sym)* sym, ElfW(Addr) soaddr, bool in_dls) {
   // Skip TLS symbols. A TLS symbol's value is relative to the start of the TLS segment rather than
   // to the start of the solib. The solib only reserves space for the initialized part of the TLS
   // segment. (i.e. .tdata is followed by .tbss, and .tbss overlaps other sections.)
+  //
+  // The value of a SHN_DLS symbol is relative to the start of PT_DLS. Only those symbols are
+  // compared with an address in the solib's DLS memory, and they are compared with no other.
+  // Like a lookup, accept only data symbols there (never an ifunc, whose resolver would run).
   return sym->st_shndx != SHN_UNDEF &&
       ELF_ST_TYPE(sym->st_info) != STT_TLS &&
+      (sym->st_shndx == SHN_DLS) == in_dls &&
+      (!in_dls || ELF_ST_TYPE(sym->st_info) == STT_OBJECT ||
+       ELF_ST_TYPE(sym->st_info) == STT_NOTYPE) &&
       soaddr >= sym->st_value &&
       soaddr < sym->st_value + sym->st_size;
 }
 
 ElfW(Sym)* soinfo::gnu_addr_lookup(const void* addr) {
-  ElfW(Addr) soaddr = reinterpret_cast<ElfW(Addr)>(addr) - load_bias;
+  const ElfW(Addr) untagged = untag_dls_address(reinterpret_cast<ElfW(Addr)>(addr));
+  const ElfW(Addr) reloc_base = untag_dls_address(dls_bias());
+  const bool in_dls = dls_size() > 0 && reloc_base != 0 && untagged >= reloc_base &&
+                      untagged - reloc_base < dls_size();
+  const ElfW(Addr) soaddr = in_dls ? (untagged - reloc_base) : (untagged - load_bias);
 
   for (size_t i = 0; i < gnu_nbucket_; ++i) {
     uint32_t n = gnu_bucket_[i];
@@ -398,7 +409,7 @@ ElfW(Sym)* soinfo::gnu_addr_lookup(const void* addr) {
 
     do {
       ElfW(Sym)* sym = symtab_ + n;
-      if (symbol_matches_soaddr(sym, soaddr)) {
+      if (symbol_matches_soaddr(sym, soaddr, in_dls)) {
         return sym;
       }
     } while ((gnu_chain_[n++] & 1) == 0);
@@ -408,13 +419,17 @@ ElfW(Sym)* soinfo::gnu_addr_lookup(const void* addr) {
 }
 
 ElfW(Sym)* soinfo::elf_addr_lookup(const void* addr) {
-  ElfW(Addr) soaddr = reinterpret_cast<ElfW(Addr)>(addr) - load_bias;
+  const ElfW(Addr) untagged = untag_dls_address(reinterpret_cast<ElfW(Addr)>(addr));
+  const ElfW(Addr) reloc_base = untag_dls_address(dls_bias());
+  const bool in_dls = dls_size() > 0 && reloc_base != 0 && untagged >= reloc_base &&
+                      untagged - reloc_base < dls_size();
+  const ElfW(Addr) soaddr = in_dls ? (untagged - reloc_base) : (untagged - load_bias);
 
   // Search the library's symbol table for any defined symbol which
   // contains this address.
   for (size_t i = 0; i < nchain_; ++i) {
     ElfW(Sym)* sym = symtab_ + i;
-    if (symbol_matches_soaddr(sym, soaddr)) {
+    if (symbol_matches_soaddr(sym, soaddr, in_dls)) {
       return sym;
     }
   }

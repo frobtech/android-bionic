@@ -809,17 +809,23 @@ soinfo* find_containing_library(const void* p) {
   // Addresses within a library may be tagged if they point to globals. Untag
   // them so that the bounds check succeeds.
   ElfW(Addr) address = reinterpret_cast<ElfW(Addr)>(untag_address(p));
+  ElfW(Addr) reloc_address = untag_dls_address(reinterpret_cast<ElfW(Addr)>(p));
   for (soinfo* si = solist_get_head(); si != nullptr; si = si->next) {
-    if (address < si->base || address - si->base >= si->size) {
-      continue;
-    }
-    ElfW(Addr) vaddr = address - si->load_bias;
-    for (size_t i = 0; i != si->phnum; ++i) {
-      const ElfW(Phdr)* phdr = &si->phdr[i];
-      if (phdr->p_type != PT_LOAD) {
-        continue;
+    if (address >= si->base && address - si->base < si->size) {
+      ElfW(Addr) vaddr = address - si->load_bias;
+      for (size_t i = 0; i != si->phnum; ++i) {
+        const ElfW(Phdr)* phdr = &si->phdr[i];
+        if (phdr->p_type != PT_LOAD) {
+          continue;
+        }
+        if (vaddr >= phdr->p_vaddr && vaddr < phdr->p_vaddr + phdr->p_memsz) {
+          return si;
+        }
       }
-      if (vaddr >= phdr->p_vaddr && vaddr < phdr->p_vaddr + phdr->p_memsz) {
+    }
+    if (si->dls_size() > 0 && si->dls_bias() != 0) {
+      ElfW(Addr) reloc_base = untag_dls_address(si->dls_bias());
+      if (reloc_address >= reloc_base && reloc_address - reloc_base < si->dls_size()) {
         return si;
       }
     }

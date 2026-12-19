@@ -1020,7 +1020,7 @@ TEST(DlsLinkerIntegrationTest, RoPrototypeRedirectionAcrossRelrDlsRelrRelaAndGnu
 
 // -----------------------------------------------------------------------------
 // 4. Breadth-first R_*_COPY of pointer-bearing SHN_DLS into PT_GNU_RELRO,
-//    and stray SHN_DLS dlsym rejection.
+//    stray SHN_DLS dlsym rejection, and GNU-hash + SysV-hash dladdr.
 // -----------------------------------------------------------------------------
 namespace {
 
@@ -1063,7 +1063,7 @@ static_assert(sizeof(SomainRelroCopyImage) == 8192);
 
 }  // namespace
 
-TEST(DlsLinkerIntegrationTest, BreadthFirstPointerCopyRelocAndDlsymRejection) {
+TEST(DlsLinkerIntegrationTest, BreadthFirstPointerCopyRelocDlsymRejectionAndGnuAndSysvDladdr) {
   if (page_size() != 4096) {
     GTEST_SKIP() << "Fixed 4 KiB PT_GNU_RELRO layout requires 4 KiB OS page size";
   }
@@ -1326,6 +1326,38 @@ TEST(DlsLinkerIntegrationTest, BreadthFirstPointerCopyRelocAndDlsymRejection) {
   void* stray_sym = nullptr;
   EXPECT_FALSE(do_dlsym(stray_si->to_handle(), "rel_var", nullptr,
                         reinterpret_cast<const void*>(main_base), &stray_sym));
+
+  // Verify do_dladdr on GNU-hashed provider AND on a SysV-hashed provider!
+  Dl_info arena_info = {};
+  ASSERT_NE(0, do_dladdr(reinterpret_cast<const void*>(prov_rbias + 4), &arena_info));
+  EXPECT_STREQ("libprovider_gnu.so", arena_info.dli_fname);
+  EXPECT_STREQ("rel_zero", arena_info.dli_sname);
+  EXPECT_EQ(reinterpret_cast<void*>(prov_rbias), arena_info.dli_saddr);
+
+  Dl_info pt_load_zero_info = {};
+  ASSERT_NE(0, do_dladdr(reinterpret_cast<const void*>(prov_base + 4), &pt_load_zero_info));
+  EXPECT_EQ(nullptr, pt_load_zero_info.dli_sname);
+
+  // SysV-hash dladdr provider check:
+  DecodeTestDsoImage sysv_prov;
+  PopulateValidDecodeImage(&sysv_prov);
+  sysv_prov.dyns[6] = {DT_NULL, {0}};
+  ScopedTestSoinfo sysv_si(&ns, "libprovider_sysv.so");
+  sysv_si->phdr = sysv_prov.phdrs;
+  sysv_si->phnum = 3;
+  sysv_si->base = reinterpret_cast<ElfW(Addr)>(&sysv_prov);
+  sysv_si->size = sizeof(sysv_prov);
+  sysv_si->load_bias = sysv_si->base;
+  sysv_si->generate_handle();
+  solist_add_soinfo(sysv_si.get());
+  ASSERT_TRUE(sysv_si->prelink_image());
+  ASSERT_TRUE(allocate_dls_batch({sysv_si.get()}, false));
+  ASSERT_TRUE(sysv_si->link_image(lookup_list, sysv_si.get(), nullptr, nullptr));
+
+  Dl_info sysv_dl = {};
+  ASSERT_NE(0, do_dladdr(reinterpret_cast<const void*>(sysv_si->dls_bias() + 24), &sysv_dl));
+  EXPECT_STREQ("rel_var", sysv_dl.dli_sname);
+  EXPECT_EQ(reinterpret_cast<void*>(sysv_si->dls_bias() + 16), sysv_dl.dli_saddr);
 
   ResetTestSolist(nullptr);
   munmap(main_img, sizeof(SomainRelroCopyImage));
