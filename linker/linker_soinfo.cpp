@@ -39,6 +39,7 @@
 #include "linker.h"
 #include "linker_config.h"
 #include "linker_debug.h"
+#include "linker_dls.h"
 #include "linker_globals.h"
 #include "linker_gnu_hash.h"
 #include "linker_logger.h"
@@ -114,7 +115,7 @@ static inline bool check_symbol_version(const ElfW(Versym)* ver_table, uint32_t 
 
 template <bool IsGeneral>
 __attribute__((noinline)) static const ElfW(Sym)*
-soinfo_do_lookup_impl(const char* name, const version_info* vi,
+soinfo_do_lookup_impl(const char* name, const version_info* vi, const soinfo* skip_si,
                       soinfo** si_found_in, const SymbolLookupList& lookup_list) {
   const auto [ hash, name_len ] = calculate_gnu_hash(name);
   constexpr uint32_t kBloomMaskBits = sizeof(ElfW(Addr)) * 8;
@@ -132,6 +133,10 @@ soinfo_do_lookup_impl(const char* name, const version_info* vi,
     while (true) {
       if (it == end) return nullptr;
       lib = it++;
+
+      if (__predict_false(skip_si != nullptr && lib->si_ == skip_si)) {
+        continue;
+      }
 
       if (IsGeneral && lib->needs_sysv_lookup()) {
         if (const ElfW(Sym)* sym = lib->si_->find_symbol_by_name(elf_symbol_name, vi)) {
@@ -190,8 +195,14 @@ soinfo_do_lookup_impl(const char* name, const version_info* vi,
 const ElfW(Sym)* soinfo_do_lookup(const char* name, const version_info* vi,
                                   soinfo** si_found_in, const SymbolLookupList& lookup_list) {
   return lookup_list.needs_slow_path() ?
-      soinfo_do_lookup_impl<true>(name, vi, si_found_in, lookup_list) :
-      soinfo_do_lookup_impl<false>(name, vi, si_found_in, lookup_list);
+      soinfo_do_lookup_impl<true>(name, vi, nullptr, si_found_in, lookup_list) :
+      soinfo_do_lookup_impl<false>(name, vi, nullptr, si_found_in, lookup_list);
+}
+
+const ElfW(Sym)* soinfo_do_lookup_skip(const char* name, const version_info* vi,
+                                        const soinfo* skip_si, soinfo** si_found_in,
+                                        const SymbolLookupList& lookup_list) {
+  return soinfo_do_lookup_impl<true>(name, vi, skip_si, si_found_in, lookup_list);
 }
 
 soinfo::soinfo(android_namespace_t* ns, const char* realpath, const struct stat* file_stat,
@@ -214,6 +225,7 @@ soinfo::soinfo(android_namespace_t* ns, const char* realpath, const struct stat*
 }
 
 soinfo::~soinfo() {
+  release_soinfo_dls(this);
   g_soinfo_handles_map.erase(handle_);
 }
 
@@ -890,4 +902,75 @@ const ElfW(Relr)* soinfo::dls_relr() const {
 
 size_t soinfo::dls_relr_count() const {
   return is_lp64_or_has_min_version(7) ? dls_relr_count_ : 0;
+}
+
+void soinfo::copy_dls_prototype() {
+  const ElfW(Phdr)* phdr = pt_dls();
+  if (phdr == nullptr || phdr->p_filesz == 0 || dls_bias() == 0) {
+    return;
+  }
+  const void* src = reinterpret_cast<const void*>(load_bias + phdr->p_vaddr);
+#if defined(__aarch64__)
+  void* dst = reinterpret_cast<void*>(dls_bias());
+#else
+  void* dst = reinterpret_cast<void*>(untag_dls_address(dls_bias()));
+#endif
+  memcpy(dst, src, phdr->p_filesz);
+}
+
+void soinfo::add_deferred_copy_reloc(void* dst, soinfo* def_si, const ElfW(Sym)* def_sym,
+                                     size_t size) {
+  CHECK(is_lp64_or_has_min_version(7));
+  deferred_copy_relocs_.push_back(DeferredCopyReloc{
+      .dst = dst,
+      .def_si = def_si,
+      .def_sym = def_sym,
+      .size = size,
+  });
+}
+
+bool soinfo::has_deferred_copy_relocs() const {
+  return is_lp64_or_has_min_version(7) && !deferred_copy_relocs_.empty();
+}
+
+bool soinfo::finalize_deferred_copy_relocs() {
+  if (!is_lp64_or_has_min_version(7)) {
+    return true;
+  }
+  // In 16 KiB app compat mode, link_image() has already made the region that
+  // holds PT_GNU_RELRO read-only, and a COPY target can be in it (.bss.rel.ro).
+  const bool compat_unprotect = should_use_16kib_app_compat_ && !deferred_copy_relocs_.empty();
+  if (compat_unprotect && !unprotect_16kib_app_compat_code()) {
+    DL_ERR("can't make compat loaded binary \"%s\" writable: %m", get_realpath());
+    return false;
+  }
+  for (const DeferredCopyReloc& entry : deferred_copy_relocs_) {
+    if (entry.def_si == nullptr || entry.def_sym == nullptr ||
+        !entry.def_si->has_completed_link_image() ||
+        (entry.def_si->dls_size() > 0 && entry.def_si->dls_bias() == 0)) {
+      DL_ERR("deferred COPY relocation in \"%s\" references unlinked provider \"%s\"",
+             get_realpath(), entry.def_si != nullptr ? entry.def_si->get_realpath() : "<null>");
+      return false;
+    }
+    const ElfW(Addr) resolved_src = entry.def_si->resolve_symbol_address(entry.def_sym);
+#if defined(__aarch64__)
+    const void* src_ptr = reinterpret_cast<const void*>(resolved_src);
+#else
+    const void* src_ptr = reinterpret_cast<const void*>(untag_dls_address(resolved_src));
+#endif
+    if (entry.size > 0) {
+      memcpy(entry.dst, src_ptr, entry.size);
+    }
+  }
+  deferred_copy_relocs_.clear();
+  if (compat_unprotect && !protect_16kib_app_compat_code()) {
+    return false;
+  }
+  if (defer_relro_protection_) {
+    defer_relro_protection_ = false;
+    if (!is_linker() && !protect_relro()) {
+      return false;
+    }
+  }
+  return true;
 }

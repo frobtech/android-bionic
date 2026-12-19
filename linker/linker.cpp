@@ -63,6 +63,7 @@
 #include "linker_gdb_support.h"
 #include "linker_globals.h"
 #include "linker_debug.h"
+#include "linker_dls.h"
 #include "linker_dlwarning.h"
 #include "linker_main.h"
 #include "linker_namespaces.h"
@@ -300,6 +301,8 @@ static void soinfo_free(soinfo* si) {
   if (!solist_remove_soinfo(si)) {
     async_safe_fatal("soinfo=%p is not in soinfo_list (double unload?)", si);
   }
+
+  release_soinfo_dls(si);
 
   // clear links to/from si
   si->remove_all_links();
@@ -1627,6 +1630,33 @@ bool find_libraries(android_namespace_t* ns,
     }
   }
 
+  // Batch-allocate PT_DLS arena slices per namespace before link_image()
+  // so cross-DSO SHN_DLS symbolic relocations and DT_DLS_RELR see finalized
+  // dls_bias() values across the entire load closure.
+  std::vector<soinfo*> dls_batch;
+  auto dls_rollback_guard = android::base::make_scope_guard([&]() {
+    for (soinfo* batch_si : dls_batch) {
+      if (!batch_si->is_linked()) {
+        release_soinfo_dls(batch_si);
+      }
+    }
+  });
+  if (!g_is_ldd) {
+    if (start_with != nullptr && add_as_children && !start_with->is_linked()) {
+      dls_batch.push_back(start_with);
+    }
+    for (auto&& task : load_tasks) {
+      soinfo* si = task->get_soinfo();
+      if (!si->is_linked()) {
+        dls_batch.push_back(si);
+      }
+    }
+    if (!allocate_dls_batch(dls_batch, dlext_use_relro,
+                            dlext_use_relro ? &extinfo_params : nullptr)) {
+      return false;
+    }
+  }
+
   // Step 4: Construct the global group. DF_1_GLOBAL bit is force set for LD_PRELOADed libs because
   // they must be added to the global group. Note: The DF_1_GLOBAL bit for a library is normally set
   // in step 3.
@@ -1726,6 +1756,16 @@ bool find_libraries(android_namespace_t* ns,
     }
   }
 
+  // Finalize deferred SHN_DLS R_*_COPY relocations once all local_group_roots
+  // (including providers in linked APEX/system namespaces) have completed link_image().
+  if (!g_is_ldd) {
+    for (soinfo* si : dls_batch) {
+      if (si->has_deferred_copy_relocs() && !si->finalize_deferred_copy_relocs()) {
+        return false;
+      }
+    }
+  }
+
   // Step 7: Mark all load_tasks as linked and increment refcounts
   // for references between load_groups (at this point it does not matter if
   // referenced load_groups were loaded by previous dlopen or as part of this
@@ -1738,6 +1778,7 @@ bool find_libraries(android_namespace_t* ns,
     soinfo* si = task->get_soinfo();
     si->set_linked();
   }
+  dls_rollback_guard.Disable();
 
   for (auto&& task : load_tasks) {
     soinfo* si = task->get_soinfo();
@@ -2728,25 +2769,54 @@ bool soinfo::lookup_version_info(const VersionTracker& version_tracker, ElfW(Wor
   return true;
 }
 
-static void apply_relr_reloc(ElfW(Addr) offset, ElfW(Addr) load_bias, bool has_memtag_globals) {
+static bool apply_relr_reloc(ElfW(Addr) offset, ElfW(Addr) load_bias, ElfW(Addr) addend_bias,
+                             bool has_memtag_globals, bool tag_value_from_mte_globals,
+                             const ElfW(Phdr)* pt_dls, ElfW(Addr) dls_bias, const char* realpath) {
+  bool in_dls_proto = false;
   ElfW(Addr) destination = offset + load_bias;
-  if (!has_memtag_globals) {
-    *reinterpret_cast<ElfW(Addr)*>(destination) += load_bias;
-    return;
+  if (pt_dls != nullptr && pt_dls->p_filesz > 0) {
+    if (offset < pt_dls->p_vaddr && pt_dls->p_vaddr - offset < sizeof(ElfW(Addr))) {
+      DL_ERR("RELR relocation at 0x%zx straddles lower bound of PT_DLS prototype in \"%s\"",
+             static_cast<size_t>(offset), realpath != nullptr ? realpath : "<unknown>");
+      return false;
+    }
+    if (offset >= pt_dls->p_vaddr && offset - pt_dls->p_vaddr < pt_dls->p_filesz) {
+      const size_t rel_off = static_cast<size_t>(offset - pt_dls->p_vaddr);
+      if (dls_bias == 0 || pt_dls->p_filesz - rel_off < sizeof(ElfW(Addr))) {
+        DL_ERR("RELR relocation at 0x%zx straddles or lacks PT_DLS arena in \"%s\"",
+               static_cast<size_t>(offset), realpath != nullptr ? realpath : "<unknown>");
+        return false;
+      }
+      in_dls_proto = true;
+#if defined(__aarch64__)
+      destination = dls_bias + rel_off;
+#else
+      destination = static_cast<ElfW(Addr)>(untag_dls_address(dls_bias) + rel_off);
+#endif
+    }
   }
 
-  ElfW(Addr)* tagged_destination =
-      reinterpret_cast<ElfW(Addr)*>(get_tagged_address(reinterpret_cast<void*>(destination)));
-  ElfW(Addr) tagged_value = reinterpret_cast<ElfW(Addr)>(
-      get_tagged_address(reinterpret_cast<void*>(*tagged_destination + load_bias)));
-  *tagged_destination = tagged_value;
+  // Redirected PT_DLS arena targets already carry the slice's MTE tag in
+  // dls_bias on Arm64 and are not part of PT_LOAD's MTE-globals table.
+  ElfW(Addr)* dest_ptr =
+      (!has_memtag_globals || in_dls_proto)
+          ? reinterpret_cast<ElfW(Addr)*>(destination)
+          : reinterpret_cast<ElfW(Addr)*>(get_tagged_address(reinterpret_cast<void*>(destination)));
+
+  ElfW(Addr) value = *dest_ptr + addend_bias;
+  if (has_memtag_globals && tag_value_from_mte_globals) {
+    value = reinterpret_cast<ElfW(Addr)>(get_tagged_address(reinterpret_cast<void*>(value)));
+  }
+  *dest_ptr = value;
+  return true;
 }
 
 // Process relocations in SHT_RELR section (experimental).
 // Details of the encoding are described in this post:
 //   https://groups.google.com/d/msg/generic-abi/bX460iggiKg/Pi9aSwwABgAJ
 bool relocate_relr(const ElfW(Relr) * begin, const ElfW(Relr) * end, ElfW(Addr) load_bias,
-                   bool has_memtag_globals) {
+                   bool has_memtag_globals, ElfW(Addr) addend_bias, bool tag_value_from_mte_globals,
+                   const ElfW(Phdr)* pt_dls, ElfW(Addr) dls_bias, const char* realpath) {
   constexpr size_t wordsize = sizeof(ElfW(Addr));
 
   ElfW(Addr) base = 0;
@@ -2757,7 +2827,10 @@ bool relocate_relr(const ElfW(Relr) * begin, const ElfW(Relr) * end, ElfW(Addr) 
     if ((entry&1) == 0) {
       // Even entry: encodes the offset for next relocation.
       offset = static_cast<ElfW(Addr)>(entry);
-      apply_relr_reloc(offset, load_bias, has_memtag_globals);
+      if (!apply_relr_reloc(offset, load_bias, addend_bias, has_memtag_globals,
+                            tag_value_from_mte_globals, pt_dls, dls_bias, realpath)) {
+        return false;
+      }
       // Set base offset for subsequent bitmap entries.
       base = offset + wordsize;
       continue;
@@ -2768,7 +2841,10 @@ bool relocate_relr(const ElfW(Relr) * begin, const ElfW(Relr) * end, ElfW(Addr) 
     while (entry != 0) {
       entry >>= 1;
       if ((entry&1) != 0) {
-        apply_relr_reloc(offset, load_bias, has_memtag_globals);
+        if (!apply_relr_reloc(offset, load_bias, addend_bias, has_memtag_globals,
+                              tag_value_from_mte_globals, pt_dls, dls_bias, realpath)) {
+          return false;
+        }
       }
       offset += wordsize;
     }
@@ -3343,6 +3419,12 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
     target_sdk_version_ = get_application_target_sdk_version();
   }
 
+  // The file image of PT_DLS lies in a read-only PT_LOAD, outside PT_GNU_RELRO.
+  // Copy it into the module's DLS slice before relocate(), which applies the
+  // relocations whose r_offset is within that image to the copy instead.
+  if (!g_is_ldd) {
+    copy_dls_prototype();
+  }
   if (this != solist_get_vdso() && !relocate(lookup_list)) {
     return false;
   }
@@ -3368,8 +3450,16 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
 bool soinfo::finish_link_image(const android_dlextinfo* extinfo, size_t* relro_fd_offset) {
   // We can also turn on GNU RELRO protection if we're not linking the dynamic linker
   // itself --- it can't make system calls yet, and will have to call protect_relro later.
-  if (!is_linker() && !protect_relro()) {
-    return false;
+  // If an executable queued deferred SHN_DLS R_*_COPY relocations against
+  // not-yet-relocated shared libraries in its local_group, defer protect_relro()
+  // until finalize_deferred_copy_relocs() completes (in case any COPY target resides
+  // inside .bss.rel.ro / PT_GNU_RELRO).
+  if (!is_linker()) {
+    if (has_deferred_copy_relocs()) {
+      defer_relro_protection_ = true;
+    } else if (!protect_relro()) {
+      return false;
+    }
   }
 
   if (should_tag_memtag_globals()) {

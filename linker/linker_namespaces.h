@@ -29,6 +29,7 @@
 #pragma once
 
 #include "linker_common_types.h"
+#include "linker_dls.h"
 
 #include <string>
 #include <vector>
@@ -76,7 +77,13 @@ struct android_namespace_t {
     is_also_used_as_anonymous_(false) {}
 
   const char* get_name() const { return name_.c_str(); }
-  void set_name(const char* name) { name_ = name; }
+  void set_name(const char* name) {
+    name_ = name != nullptr ? name : "";
+    dls_allocator_.set_namespace_name(name_.c_str());
+  }
+
+  DlsAllocator& dls_allocator() { return dls_allocator_; }
+  const DlsAllocator& dls_allocator() const { return dls_allocator_; }
 
   bool is_isolated() const { return is_isolated_; }
   void set_isolated(bool isolated) { is_isolated_ = isolated; }
@@ -173,6 +180,7 @@ struct android_namespace_t {
   // shared sonames.
   std::vector<android_namespace_link_t> linked_namespaces_;
   soinfo_list_t soinfo_list_;
+  DlsAllocator dls_allocator_;
 
   DISALLOW_COPY_AND_ASSIGN(android_namespace_t);
 };

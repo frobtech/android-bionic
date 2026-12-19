@@ -65,6 +65,32 @@ void ResetTestSolist(soinfo* sentinel, soinfo* somain_si = nullptr);
 
 namespace {
 
+#if defined(__aarch64__)
+constexpr uint32_t kRelType = R_AARCH64_RELATIVE;
+constexpr uint32_t kDlsRelativeType = R_AARCH64_DLS_RELATIVE;
+constexpr uint32_t kGlobDatType = R_AARCH64_GLOB_DAT;
+constexpr uint32_t kAbsType = R_AARCH64_ABS64;
+constexpr uint32_t kCopyType = R_AARCH64_COPY;
+#elif defined(__x86_64__)
+constexpr uint32_t kRelType = R_X86_64_RELATIVE;
+constexpr uint32_t kDlsRelativeType = R_X86_64_DLS_RELATIVE;
+constexpr uint32_t kGlobDatType = R_X86_64_GLOB_DAT;
+constexpr uint32_t kAbsType = R_X86_64_64;
+constexpr uint32_t kCopyType = R_X86_64_COPY;
+#elif defined(__riscv)
+constexpr uint32_t kRelType = R_RISCV_RELATIVE;
+constexpr uint32_t kDlsRelativeType = R_RISCV_DLS_RELATIVE;
+constexpr uint32_t kGlobDatType = R_RISCV_64;
+constexpr uint32_t kAbsType = R_RISCV_64;
+constexpr uint32_t kCopyType = R_RISCV_COPY;
+#else
+#error "Unsupported 64-bit architecture"
+#endif
+
+constexpr Elf64_Xword MakeRInfo64(uint32_t sym, uint32_t type) {
+  return (static_cast<Elf64_Xword>(sym) << 32) | static_cast<Elf64_Xword>(type);
+}
+
 class ScopedTestSoinfo {
  public:
   ScopedTestSoinfo(android_namespace_t* ns, const char* realpath) {
@@ -72,6 +98,7 @@ class ScopedTestSoinfo {
     si_ = new (storage_) soinfo(ns, realpath, nullptr, 0, 0);
   }
   ~ScopedTestSoinfo() {
+    release_soinfo_dls(si_);
     si_->~soinfo();
   }
   soinfo* get() { return si_; }
@@ -581,4 +608,1118 @@ TEST(DlsAllocatorTest, StandaloneSlabPackingGuardsSealAndRelease) {
   alloc.Release(m3.si());
   EXPECT_EQ(0u, alloc.slab_count());
   EXPECT_EQ(0u, alloc.active_allocation_count());
+}
+
+// -----------------------------------------------------------------------------
+// 2. Sub-page packing, single prototype copy, VMA naming, guard pages, 16 KiB
+//    page density, Zygote fork() seal, dlclose slab munmap, and batch rollback.
+// -----------------------------------------------------------------------------
+TEST(DlsAllocatorTest, SubPagePackingSingleCopyVmaNameAndGuardPages) {
+  android_namespace_t ns;
+  ns.set_name("sphal_vendor");
+
+  MiniRelocModule m0(&ns, "libzero_align.so", /*filesz=*/5, /*memsz=*/13, /*align=*/0, 0x11);
+  MiniRelocModule m1(&ns, "libvec16.so", /*filesz=*/16, /*memsz=*/32, /*align=*/16, 0x22);
+  MiniRelocModule m2(&ns, "libcache64.so", /*filesz=*/24, /*memsz=*/80, /*align=*/64, 0x33);
+  MiniRelocModule m3(&ns, "libpage8k.so", /*filesz=*/12, /*memsz=*/40, /*align=*/8192, 0x44);
+  MiniRelocModule m_empty(&ns, "libempty.so", /*filesz=*/0, /*memsz=*/0, /*align=*/8, 0x55);
+
+  ASSERT_TRUE(ns.dls_allocator().AllocateBatch({m0.si(), m1.si(), m2.si(), m3.si(), m_empty.si()},
+                                               /*deterministic=*/true));
+  EXPECT_EQ(1u, ns.dls_allocator().slab_count());
+  EXPECT_EQ(4u, ns.dls_allocator().active_allocation_count());
+  EXPECT_EQ(0u, m_empty.si()->dls_bias());
+
+  EXPECT_EQ(0u, m1.si()->dls_bias() % 16u);
+  EXPECT_EQ(0u, m2.si()->dls_bias() % 64u);
+  EXPECT_EQ(0u, m3.si()->dls_bias() % 8192u);
+
+  // AllocateBatch() leaves the anonymous RW slab zero-initialized until
+  // soinfo::copy_dls_prototype() runs right before relocate() (single copy!).
+  for (MiniRelocModule* m : {&m0, &m1, &m2, &m3}) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(m->si()->dls_bias());
+    for (size_t i = 0; i < m->si()->dls_size(); ++i) {
+      EXPECT_EQ(0u, bytes[i]);
+    }
+    m->si()->copy_dls_prototype();
+    EXPECT_EQ(0, memcmp(bytes, m->proto().data(), m->proto().size()));
+    for (size_t z = m->proto().size(); z < m->si()->dls_size(); ++z) {
+      EXPECT_EQ(0u, bytes[z]);
+    }
+  }
+
+  const auto slabs = ns.dls_allocator().GetSlabSnapshots();
+  ASSERT_EQ(1u, slabs.size());
+  EXPECT_EQ("dls:sphal_vendor", slabs[0].vma_name);
+  EXPECT_TRUE(ProcMapsContainsVma(slabs[0].data_base, "[anon:dls:sphal_vendor]", "rw"));
+  EXPECT_TRUE(ProcMapsContainsVma(slabs[0].mapping_base, "", "---p"));
+  EXPECT_TRUE(ProcMapsContainsVma(slabs[0].data_base + slabs[0].data_capacity, "", "---p"));
+
+  EXPECT_EXIT(
+      {
+        *reinterpret_cast<volatile uint8_t*>(slabs[0].data_base - 1) = 1;
+        _exit(0);
+      },
+      ::testing::KilledBySignal(SIGSEGV), "");
+}
+
+// The loader copies the whole PT_DLS file image with one plain memcpy: every
+// byte of [0, p_filesz) is written, zero bytes and whole zero pages included,
+// and nothing past p_filesz is written.
+TEST(DlsAllocatorTest, PrototypeCopyIsPlainMemcpyOfWholeFileImage) {
+  constexpr size_t kFileSize = 5 * 4096 + 24;
+  constexpr size_t kMemSize = kFileSize + 4096 + 40;
+  constexpr uint8_t kDirty = 0xa5;
+
+  android_namespace_t ns;
+  ns.set_name("copy_ns");
+
+  // A mostly-zero image: a few non-zero bytes separated by zero runs of several
+  // pages, with zero bytes at both ends.
+  MiniRelocModule mod(&ns, "libsparse_image.so", kFileSize, kMemSize, 16);
+  std::vector<uint8_t>& proto = mod.mutable_proto();
+  std::fill(proto.begin(), proto.end(), 0);
+  proto[1] = 0x11;
+  proto[4096 + 7] = 0x22;
+  proto[4 * 4096 + 4095] = 0x33;
+  proto[kFileSize - 2] = 0x44;
+
+  ASSERT_TRUE(ns.dls_allocator().AllocateBatch({mod.si()}, /*deterministic=*/false));
+  auto* slice = reinterpret_cast<uint8_t*>(untag_dls_address(mod.si()->dls_bias()));
+  ASSERT_NE(nullptr, slice);
+
+  // Dirty the whole slice first, so that a copy which skipped zero words or zero
+  // pages would leave stale bytes behind.
+  memset(slice, kDirty, kMemSize);
+  mod.si()->copy_dls_prototype();
+
+  EXPECT_EQ(0, memcmp(slice, proto.data(), kFileSize));
+  EXPECT_EQ(static_cast<ptrdiff_t>(kFileSize - 4),
+            std::count(slice, slice + kFileSize, uint8_t{0}));
+  for (size_t i = kFileSize; i < kMemSize; ++i) {
+    ASSERT_EQ(kDirty, slice[i]) << "byte " << i << " past p_filesz was written";
+  }
+}
+
+TEST(DlsAllocatorTest, SixteenKiBPageDensityZygoteForkSealDlcloseAndRollback) {
+  constexpr size_t k16KiB = 16384;
+  constexpr size_t kNumZygoteLibs = 60;
+
+  android_namespace_t zygote_ns;
+  zygote_ns.set_name("default");
+  zygote_ns.dls_allocator().set_page_size_for_testing(k16KiB);
+
+  std::vector<std::unique_ptr<MiniRelocModule>> libs;
+  std::vector<soinfo*> batch;
+  for (size_t i = 0; i < kNumZygoteLibs; ++i) {
+    libs.push_back(std::make_unique<MiniRelocModule>(
+        &zygote_ns, "libzygote_" + std::to_string(i) + ".so",
+        /*filesz=*/24, /*memsz=*/64, /*align=*/8, static_cast<uint8_t>(i + 1)));
+    batch.push_back(libs.back()->si());
+  }
+
+  ASSERT_TRUE(zygote_ns.dls_allocator().AllocateBatch(batch, /*deterministic=*/false));
+  ASSERT_EQ(1u, zygote_ns.dls_allocator().slab_count());
+  const auto pre_seal_snaps = zygote_ns.dls_allocator().GetSlabSnapshots();
+  // 60 small modules pack into one 16 KiB page, inside the minimum reservation.
+  EXPECT_EQ(kDlsMinSlabReservation, pre_seal_snaps[0].data_capacity);
+  EXPECT_LE(pre_seal_snaps[0].cursor, k16KiB);
+  EXPECT_EQ(kNumZygoteLibs, pre_seal_snaps[0].ref_count);
+
+  const size_t sealed_cursor = pre_seal_snaps[0].cursor;
+  zygote_ns.dls_allocator().Seal();
+  const auto sealed_snaps = zygote_ns.dls_allocator().GetSlabSnapshots();
+  ASSERT_EQ(1u, sealed_snaps.size());
+  EXPECT_TRUE(sealed_snaps[0].sealed);
+  // Sealing folds the untouched reservation tail into the trailing guard
+  // (PROT_NONE) without changing the extent of the mapping.
+  EXPECT_EQ(k16KiB, sealed_snaps[0].data_capacity);
+  EXPECT_EQ(pre_seal_snaps[0].mapping_base, sealed_snaps[0].mapping_base);
+  EXPECT_EQ(pre_seal_snaps[0].mapping_size, sealed_snaps[0].mapping_size);
+  EXPECT_TRUE(ProcMapsContainsVma(sealed_snaps[0].data_base, "", "rw-"));
+  EXPECT_TRUE(ProcMapsContainsVma(sealed_snaps[0].data_base + k16KiB, "", "---"));
+  EXPECT_TRUE(ProcMapsContainsVma(pre_seal_snaps[0].data_base + pre_seal_snaps[0].data_capacity, "",
+                                  "---"));
+
+  pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    MiniRelocModule post_fork_mod(&zygote_ns, "libpostfork.so", 32, 64, 16, 0x77);
+    if (!zygote_ns.dls_allocator().AllocateBatch({post_fork_mod.si()}, false)) {
+      _exit(2);
+    }
+    const auto child_snaps = zygote_ns.dls_allocator().GetSlabSnapshots();
+    if (child_snaps.size() != 2 || child_snaps[0].cursor != sealed_cursor ||
+        child_snaps[1].data_base == child_snaps[0].data_base) {
+      _exit(3);
+    }
+    _exit(0);
+  }
+  int status = 0;
+  ASSERT_EQ(pid, waitpid(pid, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(0, WEXITSTATUS(status));
+
+  // Verify dlclose reference counting & full slab munmap at refcount 0.
+  android_namespace_t dlclose_ns;
+  dlclose_ns.set_name("dlclose_ns");
+  MiniRelocModule a(&dlclose_ns, "liba.so", 16, 48, 16, 0x11);
+  MiniRelocModule b(&dlclose_ns, "libb.so", 16, 48, 16, 0x22);
+  ASSERT_TRUE(dlclose_ns.dls_allocator().AllocateBatch({a.si(), b.si()}, false));
+  a.si()->copy_dls_prototype();
+  b.si()->copy_dls_prototype();
+  const auto dsnaps = dlclose_ns.dls_allocator().GetSlabSnapshots();
+  const uintptr_t map_start = dsnaps[0].mapping_base;
+  const uintptr_t map_end = map_start + dsnaps[0].mapping_size;
+
+  release_soinfo_dls(a.si());
+  EXPECT_EQ(1u, dlclose_ns.dls_allocator().GetSlabSnapshots()[0].ref_count);
+  EXPECT_TRUE(ProcMapsOverlapsRange(map_start, map_end));
+  release_soinfo_dls(b.si());
+  EXPECT_EQ(0u, dlclose_ns.dls_allocator().slab_count());
+  EXPECT_FALSE(ProcMapsOverlapsRange(map_start, map_end));
+
+  // A sealed, tail-trimmed slab is still unmapped in full (both guards and the
+  // trimmed tail) when its last module is released.
+  android_namespace_t sealed_ns;
+  sealed_ns.set_name("sealed_ns");
+  sealed_ns.dls_allocator().set_page_size_for_testing(k16KiB);
+  MiniRelocModule c(&sealed_ns, "libc_sealed.so", 16, 48, 16, 0x55);
+  ASSERT_TRUE(sealed_ns.dls_allocator().AllocateBatch({c.si()}, false));
+  const auto csnaps = sealed_ns.dls_allocator().GetSlabSnapshots();
+  ASSERT_EQ(1u, csnaps.size());
+  const uintptr_t cmap_start = csnaps[0].mapping_base;
+  const uintptr_t cmap_end = cmap_start + csnaps[0].mapping_size;
+  EXPECT_EQ(kDlsMinSlabReservation + 2 * k16KiB, csnaps[0].mapping_size);
+  sealed_ns.dls_allocator().Seal();
+  EXPECT_EQ(k16KiB, sealed_ns.dls_allocator().GetSlabSnapshots()[0].data_capacity);
+  release_soinfo_dls(c.si());
+  EXPECT_EQ(0u, sealed_ns.dls_allocator().slab_count());
+  EXPECT_FALSE(ProcMapsOverlapsRange(cmap_start, cmap_end));
+
+  // Verify allocate_dls_batch() rolls back earlier namespaces when a later
+  // namespace fails slab allocation (overflowing size_t).
+  android_namespace_t ok_ns;
+  android_namespace_t fail_ns;
+  MiniRelocModule ok_mod(&ok_ns, "libok.so", 16, 48, 8, 0x33);
+  MiniRelocModule huge_mod(&fail_ns, "libhuge.so", 0, SIZE_MAX - 16, 64, 0x44);
+  EXPECT_FALSE(allocate_dls_batch({ok_mod.si(), huge_mod.si()}, false));
+  EXPECT_EQ(0u, ok_mod.si()->dls_bias());
+  EXPECT_EQ(0u, ok_ns.dls_allocator().slab_count());
+}
+
+// -----------------------------------------------------------------------------
+// 3. Hardware PROT_READ PF_R prototype redirection (DT_RELR, DT_DLS_RELR, RELA) +
+//    real PT_GNU_RELRO GOT protection + one-past-the-end R_*_DLS_RELATIVE.
+// -----------------------------------------------------------------------------
+namespace {
+
+constexpr size_t kNumBulkDlsRelrSlots = 72;
+
+struct alignas(4096) RoPrototypeAndRelroGotImage {
+  // Page 0 (0x0000..0x0fff): strictly PROT_READ PF_R PT_LOAD containing headers,
+  // dynamic tables, AND pointer-bearing dls_proto[6] right before Page 1!
+  ElfW(Phdr) phdrs[5] = {};
+  ElfW(Dyn) dyns[20] = {};
+  uint32_t sysv_hash[4] = {1, 1, 0, 0};
+  char strtab[32] = "\0librelro_dls_relr.so";
+  ElfW(Sym) symtab[1] = {};
+  ElfW(Relr) relr_entries[2] = {};
+  ElfW(Relr) dls_relr_entries[5] = {};
+  ElfW(Rela) rela_entries[3] = {};
+  uint8_t
+      pad_before_proto[4096 - (sizeof(phdrs) + sizeof(dyns) + sizeof(sysv_hash) + sizeof(strtab) +
+                               sizeof(symtab) + sizeof(relr_entries) + sizeof(dls_relr_entries) +
+                               sizeof(rela_entries) + 6 * sizeof(uint64_t))] = {};
+  uint64_t dls_proto[6] = {};
+
+  // Page 1 (0x1000..0x1fff): RW PT_LOAD covered by PT_GNU_RELRO, starting
+  // immediately at p_vaddr + p_filesz (0x1000) while p_memsz == 576 > p_filesz!
+  uint64_t got_slots[kNumBulkDlsRelrSlots] = {};
+  uint64_t rrel_slots[2] = {};
+  uint8_t pad_page1[4096 - (sizeof(got_slots) + sizeof(rrel_slots))] = {};
+};
+static_assert(sizeof(RoPrototypeAndRelroGotImage) == 8192);
+
+}  // namespace
+
+TEST(DlsLinkerIntegrationTest, RoPrototypeRedirectionAcrossRelrDlsRelrRelaAndGnuRelro) {
+  if (page_size() != 4096) {
+    GTEST_SKIP() << "Fixed 4 KiB PT_GNU_RELRO layout requires 4 KiB OS page size";
+  }
+
+  auto* img = static_cast<RoPrototypeAndRelroGotImage*>(
+      mmap(nullptr, sizeof(RoPrototypeAndRelroGotImage), PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(MAP_FAILED, img);
+  new (img) RoPrototypeAndRelroGotImage();
+  const ElfW(Addr) base_addr = reinterpret_cast<ElfW(Addr)>(img);
+
+  img->phdrs[0] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R,
+      .p_offset = 0,
+      .p_vaddr = 0,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 4096,
+  };
+  img->phdrs[1] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R | PF_W,
+      .p_offset = 4096,
+      .p_vaddr = 4096,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 4096,
+  };
+  img->phdrs[2] = {
+      .p_type = PT_DYNAMIC,
+      .p_flags = PF_R,
+      .p_vaddr = reinterpret_cast<ElfW(Addr)>(img->dyns) - base_addr,
+      .p_filesz = sizeof(img->dyns),
+      .p_memsz = sizeof(img->dyns),
+      .p_align = alignof(ElfW(Dyn)),
+  };
+  img->phdrs[3] = {
+      .p_type = PT_GNU_RELRO,
+      .p_flags = PF_R,
+      .p_offset = 4096,
+      .p_vaddr = 4096,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 1,
+  };
+
+  constexpr size_t kArenaFilesz = sizeof(img->dls_proto);  // 48 B at 0x0fd0..0x1000
+  constexpr size_t kArenaMemsz = 576;                      // + 528 B .dlsbss (0 PT_LOAD VA!)
+  const ElfW(Addr) proto_vaddr = reinterpret_cast<ElfW(Addr)>(img->dls_proto) - base_addr;
+  ASSERT_EQ(4096u, proto_vaddr + kArenaFilesz);
+
+  img->phdrs[4] = {
+      .p_type = PT_DLS,
+      .p_flags = PF_R,
+      .p_vaddr = proto_vaddr,
+      .p_filesz = kArenaFilesz,
+      .p_memsz = kArenaMemsz,
+      .p_align = 64,
+  };
+
+  // Exercise all 4 relocation engines targeting dls_proto on RO Page 0:
+  //   proto[0]: RELA R_*_RELATIVE -> base_addr + 0x120
+  //   proto[1]: RELA R_*_DLS_RELATIVE -> rbias + 32
+  //   proto[2]: DT_RELR -> base_addr + 0x240 (implicit addend 0x240)
+  //   proto[3]: DT_DLS_RELR -> rbias + 40 (implicit addend 40)
+  //   proto[4..5]: constant payload
+  img->dls_proto[0] = 0;
+  img->dls_proto[1] = 0;
+  img->dls_proto[2] = 0x240;
+  img->dls_proto[3] = 40;
+  img->dls_proto[4] = 0xcafebabe12345678ULL;
+  img->dls_proto[5] = 0xdeadbeef87654321ULL;
+
+  img->relr_entries[0] = proto_vaddr + 16;  // relocates proto[2] via apply_relr_reloc redirect!
+
+  for (size_t i = 0; i < kNumBulkDlsRelrSlots; ++i) {
+    img->got_slots[i] = i * 8;
+  }
+  const ElfW(Addr) got_vaddr = reinterpret_cast<ElfW(Addr)>(img->got_slots) - base_addr;
+  ASSERT_EQ(4096u, got_vaddr);
+  img->dls_relr_entries[0] = proto_vaddr + 24;  // relocates proto[3] via apply_relr_reloc redirect!
+  img->dls_relr_entries[1] = got_vaddr;         // relocates got_slots[0] (NOT redirected to arena!)
+  img->dls_relr_entries[2] = ~ElfW(Relr){0};    // relocates got_slots[1..63]
+  img->dls_relr_entries[3] =
+      (ElfW(Relr){0xff} << 1) | ElfW(Relr){1};  // relocates got_slots[64..71]
+
+  const ElfW(Addr) rrel_vaddr = reinterpret_cast<ElfW(Addr)>(img->rrel_slots) - base_addr;
+  img->rela_entries[0] = {
+      .r_offset = rrel_vaddr,
+      .r_info = MakeRInfo64(0, kDlsRelativeType),
+      .r_addend = static_cast<ElfW(Sword)>(kArenaMemsz),
+  };
+  img->rela_entries[1] = {
+      .r_offset = proto_vaddr,
+      .r_info = MakeRInfo64(0, kRelType),
+      .r_addend = 0x120,
+  };
+  img->rela_entries[2] = {
+      .r_offset = proto_vaddr + 8,
+      .r_info = MakeRInfo64(0, kDlsRelativeType),
+      .r_addend = 32,
+  };
+
+  size_t d = 0;
+  img->dyns[d++] = {DT_HASH, {reinterpret_cast<ElfW(Addr)>(img->sysv_hash) - base_addr}};
+  img->dyns[d++] = {DT_STRTAB, {reinterpret_cast<ElfW(Addr)>(img->strtab) - base_addr}};
+  img->dyns[d++] = {DT_STRSZ, {sizeof(img->strtab)}};
+  img->dyns[d++] = {DT_SYMTAB, {reinterpret_cast<ElfW(Addr)>(img->symtab) - base_addr}};
+  img->dyns[d++] = {DT_SYMENT, {sizeof(ElfW(Sym))}};
+  img->dyns[d++] = {DT_SONAME, {1}};
+  img->dyns[d++] = {DT_RELR, {reinterpret_cast<ElfW(Addr)>(img->relr_entries) - base_addr}};
+  img->dyns[d++] = {DT_RELRSZ, {sizeof(ElfW(Relr))}};
+  img->dyns[d++] = {DT_RELRENT, {sizeof(ElfW(Relr))}};
+  img->dyns[d++] = {DT_DLS_RELR, {reinterpret_cast<ElfW(Addr)>(img->dls_relr_entries) - base_addr}};
+  img->dyns[d++] = {DT_DLS_RELRSZ, {4 * sizeof(ElfW(Relr))}};
+  img->dyns[d++] = {DT_RELA, {reinterpret_cast<ElfW(Addr)>(img->rela_entries) - base_addr}};
+  img->dyns[d++] = {DT_RELASZ, {sizeof(img->rela_entries)}};
+  img->dyns[d++] = {DT_RELAENT, {sizeof(ElfW(Rela))}};
+  img->dyns[d++] = {DT_NULL, {0}};
+
+  // Hardware-protect Page 0 (including dls_proto!) PROT_READ BEFORE prelink/link!
+  ASSERT_EQ(0, mprotect(img, 4096, PROT_READ));
+
+  android_namespace_t ns;
+  ns.set_name("relro_test");
+  ScopedTestSoinfo sentinel(&ns, "ld-sentinel");
+  ScopedTestSoinfo si(&ns, "librelro_dls_relr.so");
+  si->phdr = img->phdrs;
+  si->phnum = 5;
+  si->base = base_addr;
+  si->size = sizeof(RoPrototypeAndRelroGotImage);
+  si->load_bias = base_addr;
+  si->generate_handle();
+  ResetTestSolist(sentinel.get(), si.get());
+
+  ASSERT_TRUE(si->prelink_image()) << linker_get_error_buffer();
+  ASSERT_TRUE(allocate_dls_batch({si.get()}, /*deterministic=*/false));
+  const ElfW(Addr) rbias = si->dls_bias();
+  ASSERT_NE(0u, rbias);
+  EXPECT_EQ(0u, rbias % 64u);
+
+  SymbolLookupList lookup_list(si.get());
+  ASSERT_TRUE(si->link_image(lookup_list, si.get(), nullptr, nullptr)) << linker_get_error_buffer();
+
+  // Verify Page 1 (PT_GNU_RELRO got_slots) was relocated in PT_LOAD (zero .dlsbss overlap!)
+  // AND is now hardware PROT_READ!
+  for (size_t i = 0; i < kNumBulkDlsRelrSlots; ++i) {
+    EXPECT_EQ(rbias + i * 8, img->got_slots[i]) << "slot " << i;
+  }
+  EXPECT_EQ(rbias + kArenaMemsz, img->rrel_slots[0]);
+  EXPECT_TRUE(ProcMapsContainsVma(base_addr + 4096, "", "r--p"));
+
+  // Verify live RW arena received all 4 redirected relocation types + .dlsbss zero-fill!
+  auto* live_words = reinterpret_cast<uint64_t*>(rbias);
+  EXPECT_EQ(base_addr + 0x120, live_words[0]);
+  EXPECT_EQ(rbias + 32, live_words[1]);
+  EXPECT_EQ(base_addr + 0x240, live_words[2]);
+  EXPECT_EQ(rbias + 40, live_words[3]);
+  EXPECT_EQ(0xcafebabe12345678ULL, live_words[4]);
+  EXPECT_EQ(0xdeadbeef87654321ULL, live_words[5]);
+  for (size_t w = 6; w < kArenaMemsz / sizeof(uint64_t); ++w) {
+    EXPECT_EQ(0ULL, live_words[w]);
+  }
+
+  // Prototype on Page 0 remained untouched!
+  EXPECT_EQ(0ULL, img->dls_proto[0]);
+  EXPECT_EQ(0x240ULL, img->dls_proto[2]);
+  EXPECT_EQ(40ULL, img->dls_proto[3]);
+
+  ResetTestSolist(nullptr);
+  munmap(img, sizeof(RoPrototypeAndRelroGotImage));
+}
+
+// -----------------------------------------------------------------------------
+// 4. Breadth-first R_*_COPY of pointer-bearing SHN_DLS into PT_GNU_RELRO,
+//    and stray SHN_DLS dlsym rejection.
+// -----------------------------------------------------------------------------
+namespace {
+
+struct alignas(4096) ProviderGnuHashImage {
+  ElfW(Phdr) phdrs[3] = {};
+  ElfW(Dyn) dyns[16] = {};
+  uint32_t gnu_hash_words[9] = {};
+  char strtab[64] = "\0libprovider_gnu.so\0rel_zero\0rel_copied";
+  ElfW(Sym) symtab[3] = {};
+  ElfW(Relr) dls_relr_entries[2] = {};
+  ElfW(Rela) rela_entries[1] = {};
+  uint64_t rel_proto[6] = {
+      0xa1a2a3a4a5a6a7a8ULL,
+      0xb1b2b3b4b5b6b7b8ULL,
+      0ULL,                   // rel_copied[0]: relocated via R_*_RELATIVE -> prov_base + 0x100
+      8ULL,                   // rel_copied[1]: relocated via DT_DLS_RELR -> prov_rbias + 8
+      0xe1e2e3e4e5e6e7e8ULL,  // rel_copied[2]: constant payload
+      0xf1f2f3f4f5f6f7f8ULL,
+  };
+};
+
+struct alignas(4096) SomainRelroCopyImage {
+  // Page 0: RO headers/dynamic/rela
+  ElfW(Phdr) phdrs[4] = {};
+  ElfW(Dyn) dyns[12] = {};
+  uint32_t sysv_hash[6] = {1, 3, 1, 0, 2, 0};
+  char strtab[64] = "\0app_main\0rel_copied\0rel_zero";
+  ElfW(Sym) symtab[3] = {};
+  ElfW(Rela) rela_entries[3] = {};
+  uint8_t pad_page0[4096 - (sizeof(phdrs) + sizeof(dyns) + sizeof(sysv_hash) + sizeof(strtab) +
+                            sizeof(symtab) + sizeof(rela_entries))] = {};
+
+  // Page 1: PT_GNU_RELRO containing GOT + interposed .bss.rel.ro COPY target!
+  uint64_t got_rel_zero = 0;
+  uint64_t got_rel_copied = 0;
+  alignas(16) uint64_t copy_bss_rel_copied[3] = {0, 0, 0};
+  uint8_t pad_page1[4096 - (2 * sizeof(uint64_t) + 3 * sizeof(uint64_t))] = {};
+};
+static_assert(sizeof(SomainRelroCopyImage) == 8192);
+
+}  // namespace
+
+TEST(DlsLinkerIntegrationTest, BreadthFirstPointerCopyRelocAndDlsymRejection) {
+  if (page_size() != 4096) {
+    GTEST_SKIP() << "Fixed 4 KiB PT_GNU_RELRO layout requires 4 KiB OS page size";
+  }
+
+  auto* prov = static_cast<ProviderGnuHashImage*>(mmap(nullptr, sizeof(ProviderGnuHashImage),
+                                                       PROT_READ | PROT_WRITE,
+                                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  auto* main_img = static_cast<SomainRelroCopyImage*>(mmap(nullptr, sizeof(SomainRelroCopyImage),
+                                                           PROT_READ | PROT_WRITE,
+                                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(MAP_FAILED, prov);
+  ASSERT_NE(MAP_FAILED, main_img);
+  new (prov) ProviderGnuHashImage();
+  new (main_img) SomainRelroCopyImage();
+
+  const ElfW(Addr) prov_base = reinterpret_cast<ElfW(Addr)>(prov);
+  const ElfW(Addr) main_base = reinterpret_cast<ElfW(Addr)>(main_img);
+
+  const uint32_t h1 = calculate_gnu_hash("rel_zero").first;
+  const uint32_t h2 = calculate_gnu_hash("rel_copied").first;
+  prov->gnu_hash_words[0] = 1;
+  prov->gnu_hash_words[1] = 1;
+  prov->gnu_hash_words[2] = 1;
+  prov->gnu_hash_words[3] = 0;
+  prov->gnu_hash_words[4] = 0xffffffffU;
+  prov->gnu_hash_words[5] = 0xffffffffU;
+  prov->gnu_hash_words[6] = 1;
+  prov->gnu_hash_words[7] = h1 & ~1U;
+  prov->gnu_hash_words[8] = h2 | 1U;
+
+  prov->symtab[1] = {
+      .st_name = 20,  // "rel_zero"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+      .st_other = STV_DEFAULT,
+      .st_shndx = SHN_DLS,
+      .st_value = 0,
+      .st_size = 16,
+  };
+  prov->symtab[2] = {
+      .st_name = 29,  // "rel_copied"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+      .st_other = STV_DEFAULT,
+      .st_shndx = SHN_DLS,
+      .st_value = 16,
+      .st_size = 24,
+  };
+
+  const ElfW(Addr) prov_proto_vaddr = reinterpret_cast<ElfW(Addr)>(prov->rel_proto) - prov_base;
+  prov->rela_entries[0] = {
+      .r_offset = prov_proto_vaddr + 16,  // rel_copied[0] -> prov_base + 0x100
+      .r_info = MakeRInfo64(0, kRelType),
+      .r_addend = 0x100,
+  };
+  prov->dls_relr_entries[0] = prov_proto_vaddr + 24;  // rel_copied[1] -> prov_rbias + 8
+
+  prov->phdrs[0] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R,
+      .p_vaddr = 0,
+      .p_filesz = sizeof(ProviderGnuHashImage),
+      .p_memsz = sizeof(ProviderGnuHashImage),
+      .p_align = 4096,
+  };
+  prov->phdrs[1] = {
+      .p_type = PT_DYNAMIC,
+      .p_flags = PF_R,
+      .p_vaddr = reinterpret_cast<ElfW(Addr)>(prov->dyns) - prov_base,
+      .p_filesz = sizeof(prov->dyns),
+      .p_memsz = sizeof(prov->dyns),
+      .p_align = alignof(ElfW(Dyn)),
+  };
+  prov->phdrs[2] = {
+      .p_type = PT_DLS,
+      .p_flags = PF_R,
+      .p_vaddr = prov_proto_vaddr,
+      .p_filesz = sizeof(prov->rel_proto),
+      .p_memsz = 96,
+      .p_align = 32,
+  };
+
+  size_t pd = 0;
+  prov->dyns[pd++] = {DT_GNU_HASH,
+                      {reinterpret_cast<ElfW(Addr)>(prov->gnu_hash_words) - prov_base}};
+  prov->dyns[pd++] = {DT_STRTAB, {reinterpret_cast<ElfW(Addr)>(prov->strtab) - prov_base}};
+  prov->dyns[pd++] = {DT_STRSZ, {sizeof(prov->strtab)}};
+  prov->dyns[pd++] = {DT_SYMTAB, {reinterpret_cast<ElfW(Addr)>(prov->symtab) - prov_base}};
+  prov->dyns[pd++] = {DT_SYMENT, {sizeof(ElfW(Sym))}};
+  prov->dyns[pd++] = {DT_SONAME, {1}};
+  prov->dyns[pd++] = {DT_DLS_RELR,
+                      {reinterpret_cast<ElfW(Addr)>(prov->dls_relr_entries) - prov_base}};
+  prov->dyns[pd++] = {DT_DLS_RELRSZ, {sizeof(ElfW(Relr))}};
+  prov->dyns[pd++] = {DT_RELA, {reinterpret_cast<ElfW(Addr)>(prov->rela_entries) - prov_base}};
+  prov->dyns[pd++] = {DT_RELASZ, {sizeof(prov->rela_entries)}};
+  prov->dyns[pd++] = {DT_RELAENT, {sizeof(ElfW(Rela))}};
+  prov->dyns[pd++] = {DT_NULL, {0}};
+  ASSERT_EQ(0, mprotect(prov, sizeof(ProviderGnuHashImage), PROT_READ));
+
+  main_img->symtab[1] = {
+      .st_name = 10,  // "rel_copied"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+      .st_other = STV_DEFAULT,
+      .st_shndx = 1,
+      .st_value = reinterpret_cast<ElfW(Addr)>(main_img->copy_bss_rel_copied) - main_base,
+      .st_size = sizeof(main_img->copy_bss_rel_copied),
+  };
+  main_img->symtab[2] = {
+      .st_name = 21,  // "rel_zero"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+      .st_other = STV_DEFAULT,
+      .st_shndx = SHN_UNDEF,
+      .st_value = 0,
+      .st_size = 16,
+  };
+  main_img->rela_entries[0] = {
+      .r_offset = reinterpret_cast<ElfW(Addr)>(&main_img->got_rel_zero) - main_base,
+      .r_info = MakeRInfo64(2, kGlobDatType),
+      .r_addend = 0,
+  };
+  main_img->rela_entries[1] = {
+      .r_offset = reinterpret_cast<ElfW(Addr)>(main_img->copy_bss_rel_copied) - main_base,
+      .r_info = MakeRInfo64(1, kCopyType),
+      .r_addend = 0,
+  };
+  main_img->rela_entries[2] = {
+      .r_offset = reinterpret_cast<ElfW(Addr)>(&main_img->got_rel_copied) - main_base,
+      .r_info = MakeRInfo64(1, kAbsType),
+      .r_addend = 8,
+  };
+
+  main_img->phdrs[0] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R,
+      .p_vaddr = 0,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 4096,
+  };
+  main_img->phdrs[1] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R | PF_W,
+      .p_offset = 4096,
+      .p_vaddr = 4096,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 4096,
+  };
+  main_img->phdrs[2] = {
+      .p_type = PT_DYNAMIC,
+      .p_flags = PF_R,
+      .p_vaddr = reinterpret_cast<ElfW(Addr)>(main_img->dyns) - main_base,
+      .p_filesz = sizeof(main_img->dyns),
+      .p_memsz = sizeof(main_img->dyns),
+      .p_align = alignof(ElfW(Dyn)),
+  };
+  main_img->phdrs[3] = {
+      .p_type = PT_GNU_RELRO,
+      .p_flags = PF_R,
+      .p_offset = 4096,
+      .p_vaddr = 4096,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 1,
+  };
+
+  size_t md = 0;
+  main_img->dyns[md++] = {DT_HASH, {reinterpret_cast<ElfW(Addr)>(main_img->sysv_hash) - main_base}};
+  main_img->dyns[md++] = {DT_STRTAB, {reinterpret_cast<ElfW(Addr)>(main_img->strtab) - main_base}};
+  main_img->dyns[md++] = {DT_STRSZ, {sizeof(main_img->strtab)}};
+  main_img->dyns[md++] = {DT_SYMTAB, {reinterpret_cast<ElfW(Addr)>(main_img->symtab) - main_base}};
+  main_img->dyns[md++] = {DT_SYMENT, {sizeof(ElfW(Sym))}};
+  main_img->dyns[md++] = {DT_SONAME, {1}};
+  main_img->dyns[md++] = {DT_RELA,
+                          {reinterpret_cast<ElfW(Addr)>(main_img->rela_entries) - main_base}};
+  main_img->dyns[md++] = {DT_RELASZ, {sizeof(main_img->rela_entries)}};
+  main_img->dyns[md++] = {DT_RELAENT, {sizeof(ElfW(Rela))}};
+  main_img->dyns[md++] = {DT_NULL, {0}};
+  ASSERT_EQ(0, mprotect(main_img, 4096, PROT_READ));
+
+  ProtectedDataGuard protect_guard;
+  android_namespace_t ns;
+  ns.set_name("default");
+  ScopedTestSoinfo sentinel(&ns, "ld-sentinel");
+  ScopedTestSoinfo somain_si(&ns, "app_main");
+  ScopedTestSoinfo prov_si(&ns, "libprovider_gnu.so");
+
+  somain_si->phdr = main_img->phdrs;
+  somain_si->phnum = 4;
+  somain_si->base = main_base;
+  somain_si->size = sizeof(SomainRelroCopyImage);
+  somain_si->load_bias = main_base;
+  somain_si->set_main_executable();
+  somain_si->generate_handle();
+
+  prov_si->phdr = prov->phdrs;
+  prov_si->phnum = 3;
+  prov_si->base = prov_base;
+  prov_si->size = sizeof(ProviderGnuHashImage);
+  prov_si->load_bias = prov_base;
+  prov_si->generate_handle();
+
+  ResetTestSolist(sentinel.get(), somain_si.get());
+  solist_add_soinfo(prov_si.get());
+  ns.add_soinfo(somain_si.get());
+  ns.add_soinfo(prov_si.get());
+
+  ASSERT_TRUE(somain_si->prelink_image()) << linker_get_error_buffer();
+  ASSERT_TRUE(prov_si->prelink_image()) << linker_get_error_buffer();
+  ASSERT_TRUE(allocate_dls_batch({somain_si.get(), prov_si.get()}, false));
+  const ElfW(Addr) prov_rbias = prov_si->dls_bias();
+  ASSERT_NE(0u, prov_rbias);
+
+  soinfo_list_t global_group;
+  soinfo_list_t local_group;
+  local_group.push_back(somain_si.get());
+  local_group.push_back(prov_si.get());
+  SymbolLookupList lookup_list(global_group, local_group);
+
+  // Link somain FIRST (breadth-first order!) before prov_si has copied/relocated its arena:
+  ASSERT_TRUE(somain_si->link_image(lookup_list, somain_si.get(), nullptr, nullptr))
+      << linker_get_error_buffer();
+  EXPECT_TRUE(somain_si->has_deferred_copy_relocs());
+  // Page 1 of somain is NOT yet PROT_READ because COPY deferred protect_relro()!
+  EXPECT_TRUE(ProcMapsContainsVma(main_base + 4096, "", "rw-p"));
+
+  // Link prov_si SECOND, then finalize deferred COPY relocations on somain:
+  ASSERT_TRUE(prov_si->link_image(lookup_list, somain_si.get(), nullptr, nullptr))
+      << linker_get_error_buffer();
+  ASSERT_TRUE(somain_si->finalize_deferred_copy_relocs()) << linker_get_error_buffer();
+  EXPECT_FALSE(somain_si->has_deferred_copy_relocs());
+  EXPECT_TRUE(ProcMapsContainsVma(main_base + 4096, "", "r--p"));
+
+  // Verify somain's interposed COPY received the RELOCATED pointer fields!
+  EXPECT_EQ(prov_rbias, main_img->got_rel_zero);
+  EXPECT_EQ(prov_base + 0x100, main_img->copy_bss_rel_copied[0]);
+  EXPECT_EQ(prov_rbias + 8, main_img->copy_bss_rel_copied[1]);
+  EXPECT_EQ(0xe1e2e3e4e5e6e7e8ULL, main_img->copy_bss_rel_copied[2]);
+  EXPECT_EQ(reinterpret_cast<ElfW(Addr)>(&main_img->copy_bss_rel_copied[1]),
+            main_img->got_rel_copied);
+
+  // Verify do_dlsym on valid provider succeeds, while stray SHN_DLS in a
+  // module without PT_DLS fails closed!
+  void* dlsym_zero = nullptr;
+  ASSERT_TRUE(do_dlsym(prov_si->to_handle(), "rel_zero", nullptr,
+                       reinterpret_cast<const void*>(main_base), &dlsym_zero));
+  EXPECT_EQ(reinterpret_cast<void*>(prov_rbias), dlsym_zero);
+
+  DecodeTestDsoImage stray_img;
+  PopulateValidDecodeImage(&stray_img);
+  stray_img.dyns[6] = {DT_NULL, {0}};
+  ScopedTestSoinfo stray_si(&ns, "libstray_no_pt.so");
+  stray_si->phdr = stray_img.phdrs;
+  stray_si->phnum = 2;  // omits PT_DLS while symtab[1] has SHN_DLS!
+  stray_si->base = reinterpret_cast<ElfW(Addr)>(&stray_img);
+  stray_si->size = sizeof(stray_img);
+  stray_si->load_bias = stray_si->base;
+  stray_si->generate_handle();
+  solist_add_soinfo(stray_si.get());
+  ns.add_soinfo(stray_si.get());
+  ASSERT_TRUE(stray_si->prelink_image());
+  void* stray_sym = nullptr;
+  EXPECT_FALSE(do_dlsym(stray_si->to_handle(), "rel_var", nullptr,
+                        reinterpret_cast<const void*>(main_base), &stray_sym));
+
+  ResetTestSolist(nullptr);
+  munmap(main_img, sizeof(SomainRelroCopyImage));
+  munmap(prov, sizeof(ProviderGnuHashImage));
+}
+
+// -----------------------------------------------------------------------------
+// 5. Straddle-from-below / straddle-from-above rejection and deterministic
+//    ANDROID_DLEXT_RESERVED_ADDRESS slab placement + PROT_NONE remap on Release.
+// -----------------------------------------------------------------------------
+TEST(DlsLinkerIntegrationTest, StraddleBoundaryRejectionAndReservedAddressDeterministicSlab) {
+  auto test_bad_reloc = [](bool use_relr, ptrdiff_t offset_from_proto) {
+    DecodeTestDsoImage img;
+    PopulateValidDecodeImage(&img);
+    const ElfW(Addr) base = reinterpret_cast<ElfW(Addr)>(&img);
+    const ElfW(Addr) proto_vaddr = reinterpret_cast<ElfW(Addr)>(img.proto_bytes) - base;
+    const ElfW(Addr) target_vaddr =
+        static_cast<ElfW(Addr)>(static_cast<ptrdiff_t>(proto_vaddr) + offset_from_proto);
+
+    ElfW(Rela) bad_rela = {
+        .r_offset = target_vaddr,
+        .r_info = MakeRInfo64(0, kRelType),
+        .r_addend = 0x10,
+    };
+    img.dls_relr_entries[0] = target_vaddr;
+    img.dls_relr_entries[1] = 0;
+
+    size_t d = 6;
+    if (use_relr) {
+      img.dyns[d++] = {DT_DLS_RELR, {reinterpret_cast<ElfW(Addr)>(img.dls_relr_entries) - base}};
+      img.dyns[d++] = {DT_DLS_RELRSZ, {sizeof(ElfW(Relr))}};
+    } else {
+      img.dyns[d++] = {DT_RELA, {reinterpret_cast<ElfW(Addr)>(&bad_rela) - base}};
+      img.dyns[d++] = {DT_RELASZ, {sizeof(ElfW(Rela))}};
+      img.dyns[d++] = {DT_RELAENT, {sizeof(ElfW(Rela))}};
+    }
+    img.dyns[d++] = {DT_NULL, {0}};
+
+    android_namespace_t ns;
+    ScopedTestSoinfo sentinel(&ns, "ld-sentinel");
+    ScopedTestSoinfo si(&ns, "libstraddle.so");
+    si->phdr = img.phdrs;
+    si->phnum = 3;
+    si->base = base;
+    si->size = sizeof(img);
+    si->load_bias = base;
+    ResetTestSolist(sentinel.get(), si.get());
+    EXPECT_TRUE(si->prelink_image());
+    EXPECT_TRUE(allocate_dls_batch({si.get()}, false));
+    const bool linked = si->link_image(SymbolLookupList(si.get()), si.get(), nullptr, nullptr);
+    ResetTestSolist(nullptr);
+    return linked;
+  };
+
+  // Straddle-from-below (proto_vaddr - 4) and straddle-from-above (proto_vaddr + 32 - 4) fail!
+  EXPECT_FALSE(test_bad_reloc(/*use_relr=*/false, -4));
+  EXPECT_FALSE(test_bad_reloc(/*use_relr=*/false, 28));
+  EXPECT_FALSE(test_bad_reloc(/*use_relr=*/true, -4));
+  EXPECT_FALSE(test_bad_reloc(/*use_relr=*/true, 28));
+
+  // R_*_DLS_RELATIVE in a module without PT_DLS must fail link_image()!
+  {
+    DecodeTestDsoImage img;
+    PopulateValidDecodeImage(&img);
+    const ElfW(Addr) base = reinterpret_cast<ElfW(Addr)>(&img);
+    img.symtab[1].st_shndx = 1;
+    ElfW(Rela) bad_rrel = {
+        .r_offset = reinterpret_cast<ElfW(Addr)>(img.proto_bytes) - base,
+        .r_info = MakeRInfo64(0, kDlsRelativeType),
+        .r_addend = 0,
+    };
+    img.dyns[6] = {DT_RELA, {reinterpret_cast<ElfW(Addr)>(&bad_rrel) - base}};
+    img.dyns[7] = {DT_RELASZ, {sizeof(ElfW(Rela))}};
+    img.dyns[8] = {DT_RELAENT, {sizeof(ElfW(Rela))}};
+    img.dyns[9] = {DT_NULL, {0}};
+
+    android_namespace_t ns;
+    ScopedTestSoinfo sentinel(&ns, "ld-sentinel");
+    ScopedTestSoinfo si(&ns, "libno_pt_rrel.so");
+    si->phdr = img.phdrs;
+    si->phnum = 2;  // no PT_DLS
+    si->base = base;
+    si->size = sizeof(img);
+    si->load_bias = base;
+    ResetTestSolist(sentinel.get(), si.get());
+    ASSERT_TRUE(si->prelink_image());
+    EXPECT_FALSE(si->link_image(SymbolLookupList(si.get()), si.get(), nullptr, nullptr));
+    ResetTestSolist(nullptr);
+  }
+
+  // Deterministic caller-reserved slab placement (ANDROID_DLEXT_RESERVED_ADDRESS):
+  const size_t gran = page_size();
+  const size_t res_bytes = 4 * gran;
+  void* res_vma = mmap(nullptr, res_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(MAP_FAILED, res_vma);
+
+  {
+    android_namespace_t relro_ns;
+    relro_ns.set_name("webview_ns");
+    MiniRelocModule w1(&relro_ns, "libwv1.so", 16, 48, 16, 0x21);
+    MiniRelocModule w2(&relro_ns, "libwv2.so", 16, 48, 32, 0x31);
+
+    address_space_params params = {
+        .start_addr = res_vma,
+        .reserved_size = res_bytes,
+        .must_use_address = true,
+    };
+    ASSERT_TRUE(allocate_dls_batch({w1.si(), w2.si()}, /*deterministic=*/true, &params));
+    const auto snaps = relro_ns.dls_allocator().GetSlabSnapshots();
+    ASSERT_EQ(1u, snaps.size());
+    EXPECT_TRUE(snaps[0].mapped_by_caller);
+    EXPECT_TRUE(snaps[0].sealed);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(res_vma), snaps[0].mapping_base);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(res_vma) + gran, snaps[0].data_base);
+    EXPECT_EQ(res_bytes - 3 * gran, params.reserved_size);
+
+    // Releasing both modules remaps [res_vma, +3*gran) back to PROT_NONE without
+    // punching a VMA hole in the caller's reservation!
+    release_soinfo_dls(w1.si());
+    release_soinfo_dls(w2.si());
+    EXPECT_EQ(0u, relro_ns.dls_allocator().slab_count());
+    EXPECT_TRUE(ProcMapsContainsVma(reinterpret_cast<uintptr_t>(res_vma) + gran, "", "---p"));
+  }
+  munmap(res_vma, res_bytes);
+}
+
+TEST(DlsLinkerIntegrationTest, CrossNamespaceCopyReloc) {
+  if (page_size() != 4096) {
+    GTEST_SKIP() << "Fixed 4 KiB ELF file/RELRO layout requires 4 KiB OS page size";
+  }
+
+  struct alignas(4096) CrossProviderElfFile {
+    Elf64_Ehdr ehdr = {};
+    Elf64_Phdr phdrs[3] = {};
+    Elf64_Shdr shdrs[3] = {};
+    Elf64_Dyn dyns[12] = {};
+    uint32_t sysv_hash[6] = {1, 2, 1, 0, 0, 0};
+    char strtab[48] = "\0libcross_prov.so\0cross_copied";
+    Elf64_Sym symtab[2] = {};
+    Elf64_Relr dls_relr_entries[1] = {};
+    alignas(16) uint64_t proto[3] = {};
+    uint8_t pad[3000] = {};
+  };
+  static_assert(sizeof(CrossProviderElfFile) == 4096);
+
+  CrossProviderElfFile prov_file;
+  memcpy(prov_file.ehdr.e_ident, ELFMAG, SELFMAG);
+  prov_file.ehdr.e_ident[EI_CLASS] = ELFCLASS64;
+  prov_file.ehdr.e_ident[EI_DATA] = ELFDATA2LSB;
+  prov_file.ehdr.e_ident[EI_VERSION] = EV_CURRENT;
+  prov_file.ehdr.e_type = ET_DYN;
+#if defined(__aarch64__)
+  prov_file.ehdr.e_machine = EM_AARCH64;
+#elif defined(__x86_64__)
+  prov_file.ehdr.e_machine = EM_X86_64;
+#elif defined(__riscv)
+  prov_file.ehdr.e_machine = EM_RISCV;
+#endif
+  prov_file.ehdr.e_version = EV_CURRENT;
+  prov_file.ehdr.e_ehsize = sizeof(Elf64_Ehdr);
+  prov_file.ehdr.e_phoff = offsetof(CrossProviderElfFile, phdrs);
+  prov_file.ehdr.e_phentsize = sizeof(Elf64_Phdr);
+  prov_file.ehdr.e_phnum = 3;
+  prov_file.ehdr.e_shoff = offsetof(CrossProviderElfFile, shdrs);
+  prov_file.ehdr.e_shentsize = sizeof(Elf64_Shdr);
+  prov_file.ehdr.e_shnum = 3;
+  prov_file.ehdr.e_shstrndx = 1;
+
+  prov_file.shdrs[1].sh_type = SHT_STRTAB;
+  prov_file.shdrs[1].sh_offset = offsetof(CrossProviderElfFile, strtab);
+  prov_file.shdrs[1].sh_size = sizeof(prov_file.strtab);
+  prov_file.shdrs[2].sh_type = SHT_DYNAMIC;
+  prov_file.shdrs[2].sh_link = 1;
+  prov_file.shdrs[2].sh_offset = offsetof(CrossProviderElfFile, dyns);
+  prov_file.shdrs[2].sh_size = sizeof(prov_file.dyns);
+
+  prov_file.phdrs[0] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R,
+      .p_offset = 0,
+      .p_vaddr = 0,
+      .p_paddr = 0,
+      .p_filesz = sizeof(CrossProviderElfFile),
+      .p_memsz = sizeof(CrossProviderElfFile),
+      .p_align = 4096,
+  };
+  prov_file.phdrs[1] = {
+      .p_type = PT_DYNAMIC,
+      .p_flags = PF_R,
+      .p_offset = offsetof(CrossProviderElfFile, dyns),
+      .p_vaddr = offsetof(CrossProviderElfFile, dyns),
+      .p_paddr = offsetof(CrossProviderElfFile, dyns),
+      .p_filesz = sizeof(prov_file.dyns),
+      .p_memsz = sizeof(prov_file.dyns),
+      .p_align = alignof(Elf64_Dyn),
+  };
+  prov_file.phdrs[2] = {
+      .p_type = PT_DLS,
+      .p_flags = PF_R,
+      .p_offset = offsetof(CrossProviderElfFile, proto),
+      .p_vaddr = offsetof(CrossProviderElfFile, proto),
+      .p_paddr = offsetof(CrossProviderElfFile, proto),
+      .p_filesz = sizeof(prov_file.proto),
+      .p_memsz = 32,
+      .p_align = 16,
+  };
+
+  prov_file.proto[0] = 0xa1b2c3d4e5f60718ULL;
+  prov_file.proto[1] = 16;  // Relocated by DT_DLS_RELR to prov_rbias + 16!
+  prov_file.proto[2] = 0xfeedfacecafebeefULL;
+  prov_file.dls_relr_entries[0] = offsetof(CrossProviderElfFile, proto) + 8;
+
+  prov_file.symtab[1] = {
+      .st_name = 18,  // "cross_copied"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+      .st_other = STV_DEFAULT,
+      .st_shndx = SHN_DLS,
+      .st_value = 0,
+      .st_size = sizeof(prov_file.proto),
+  };
+
+  size_t pd = 0;
+  prov_file.dyns[pd++] = {DT_HASH, {offsetof(CrossProviderElfFile, sysv_hash)}};
+  prov_file.dyns[pd++] = {DT_STRTAB, {offsetof(CrossProviderElfFile, strtab)}};
+  prov_file.dyns[pd++] = {DT_STRSZ, {sizeof(prov_file.strtab)}};
+  prov_file.dyns[pd++] = {DT_SYMTAB, {offsetof(CrossProviderElfFile, symtab)}};
+  prov_file.dyns[pd++] = {DT_SYMENT, {sizeof(Elf64_Sym)}};
+  prov_file.dyns[pd++] = {DT_SONAME, {1}};  // "libcross_prov.so"
+  prov_file.dyns[pd++] = {DT_DLS_RELR, {offsetof(CrossProviderElfFile, dls_relr_entries)}};
+  prov_file.dyns[pd++] = {DT_DLS_RELRSZ, {sizeof(prov_file.dls_relr_entries)}};
+  prov_file.dyns[pd++] = {DT_NULL, {0}};
+
+  char tmp_dir_tmpl[] = "/tmp/dls_xns_XXXXXX";
+  char* tmp_dir = mkdtemp(tmp_dir_tmpl);
+  ASSERT_NE(nullptr, tmp_dir);
+  const std::string so_path = std::string(tmp_dir) + "/libcross_prov.so";
+  {
+    std::ofstream out(so_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&prov_file), sizeof(prov_file));
+    ASSERT_TRUE(out.good());
+  }
+
+  // Build 3-page executable image in default_ns with PT_GNU_RELRO on page 1 and
+  // R_*_COPY for "cross_copied" on page 2 (.bss).
+  struct CrossMainImage {
+    Elf64_Phdr phdrs[4];
+    Elf64_Dyn dyns[12];
+    uint32_t sysv_hash[6];
+    char strtab[64];
+    Elf64_Sym symtab[2];
+    Elf64_Rela rela_entries[2];
+    uint8_t pad_ro[4096 - sizeof(Elf64_Phdr) * 4 - sizeof(Elf64_Dyn) * 12 - sizeof(uint32_t) * 6 -
+                   64 - sizeof(Elf64_Sym) * 2 - sizeof(Elf64_Rela) * 2];
+    // Page 1 (vaddr 4096): PT_GNU_RELRO GOT
+    Elf64_Addr got_cross_copied;
+    uint8_t pad_relro[4096 - sizeof(Elf64_Addr)];
+    // Page 2 (vaddr 8192): RW .bss interposing copy destination
+    uint64_t copy_bss_cross_copied[3];
+    uint8_t pad_bss[4096 - sizeof(uint64_t) * 3];
+  };
+  static_assert(sizeof(CrossMainImage) == 3 * 4096);
+
+  void* raw_main = mmap(nullptr, sizeof(CrossMainImage), PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(MAP_FAILED, raw_main);
+  auto main_guard = android::base::make_scope_guard([&]() {
+    munmap(raw_main, sizeof(CrossMainImage));
+    unlink(so_path.c_str());
+    rmdir(tmp_dir);
+  });
+  auto* main_img = new (raw_main) CrossMainImage{};
+  const Elf64_Addr main_base = reinterpret_cast<Elf64_Addr>(main_img);
+
+  constexpr char kMainStrtab[] = "\0app_cross_main\0libcross_prov.so\0cross_copied";
+  memcpy(main_img->strtab, kMainStrtab, sizeof(kMainStrtab));
+  main_img->sysv_hash[0] = 1;
+  main_img->sysv_hash[1] = 2;
+  main_img->sysv_hash[2] = 1;
+
+  main_img->symtab[1] = {
+      .st_name = 33,  // "cross_copied"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
+      .st_other = STV_DEFAULT,
+      .st_shndx = 1,  // Defined in executable .bss (interposing copy!)
+      .st_value = offsetof(CrossMainImage, copy_bss_cross_copied),
+      .st_size = sizeof(main_img->copy_bss_cross_copied),
+  };
+
+  main_img->rela_entries[0] = {
+      .r_offset = offsetof(CrossMainImage, copy_bss_cross_copied),
+      .r_info = (uint64_t{1} << 32) | kCopyType,
+      .r_addend = 0,
+  };
+  main_img->rela_entries[1] = {
+      .r_offset = offsetof(CrossMainImage, got_cross_copied),
+      .r_info = (uint64_t{1} << 32) | kGlobDatType,
+      .r_addend = 8,
+  };
+
+  main_img->phdrs[0] = {.p_type = PT_LOAD,
+                        .p_flags = PF_R,
+                        .p_offset = 0,
+                        .p_vaddr = 0,
+                        .p_filesz = 4096,
+                        .p_memsz = 4096,
+                        .p_align = 4096};
+  main_img->phdrs[1] = {.p_type = PT_LOAD,
+                        .p_flags = PF_R | PF_W,
+                        .p_offset = 4096,
+                        .p_vaddr = 4096,
+                        .p_filesz = 2 * 4096,
+                        .p_memsz = 2 * 4096,
+                        .p_align = 4096};
+  main_img->phdrs[2] = {.p_type = PT_DYNAMIC,
+                        .p_flags = PF_R,
+                        .p_offset = offsetof(CrossMainImage, dyns),
+                        .p_vaddr = offsetof(CrossMainImage, dyns),
+                        .p_filesz = sizeof(main_img->dyns),
+                        .p_memsz = sizeof(main_img->dyns),
+                        .p_align = alignof(Elf64_Dyn)};
+  main_img->phdrs[3] = {.p_type = PT_GNU_RELRO,
+                        .p_flags = PF_R,
+                        .p_offset = 4096,
+                        .p_vaddr = 4096,
+                        .p_filesz = 4096,
+                        .p_memsz = 4096,
+                        .p_align = 1};
+
+  size_t md = 0;
+  main_img->dyns[md++] = {DT_NEEDED, {16}};  // "libcross_prov.so"
+  main_img->dyns[md++] = {DT_HASH, {offsetof(CrossMainImage, sysv_hash)}};
+  main_img->dyns[md++] = {DT_STRTAB, {offsetof(CrossMainImage, strtab)}};
+  main_img->dyns[md++] = {DT_STRSZ, {sizeof(main_img->strtab)}};
+  main_img->dyns[md++] = {DT_SYMTAB, {offsetof(CrossMainImage, symtab)}};
+  main_img->dyns[md++] = {DT_SYMENT, {sizeof(Elf64_Sym)}};
+  main_img->dyns[md++] = {DT_SONAME, {1}};
+  main_img->dyns[md++] = {DT_RELA, {offsetof(CrossMainImage, rela_entries)}};
+  main_img->dyns[md++] = {DT_RELASZ, {sizeof(main_img->rela_entries)}};
+  main_img->dyns[md++] = {DT_RELAENT, {sizeof(Elf64_Rela)}};
+  main_img->dyns[md++] = {DT_NULL, {0}};
+  ASSERT_EQ(0, mprotect(main_img, 4096, PROT_READ));
+
+  ProtectedDataGuard protect_guard;
+  android_namespace_t default_ns;
+  default_ns.set_name("default");
+  default_ns.set_isolated(true);
+
+  android_namespace_t apex_ns;
+  apex_ns.set_name("com_android_runtime");
+  apex_ns.set_isolated(true);
+  apex_ns.set_default_library_paths(std::vector<std::string>{tmp_dir});
+  default_ns.add_linked_namespace(&apex_ns, {"libcross_prov.so"}, false);
+
+  ScopedTestSoinfo sentinel(&default_ns, "ld-sentinel");
+  ScopedTestSoinfo somain_si(&default_ns, "app_cross_main");
+  somain_si->phdr = main_img->phdrs;
+  somain_si->phnum = 4;
+  somain_si->base = main_base;
+  somain_si->size = sizeof(CrossMainImage);
+  somain_si->load_bias = main_base;
+  somain_si->set_main_executable();
+  somain_si->generate_handle();
+
+  ResetTestSolist(sentinel.get(), somain_si.get());
+  default_ns.add_soinfo(somain_si.get());
+  ASSERT_TRUE(somain_si->prelink_image()) << linker_get_error_buffer();
+
+  const char* needed_libs[] = {"libcross_prov.so"};
+  soinfo* loaded_prov = nullptr;
+  std::vector<android_namespace_t*> namespaces = {&default_ns, &apex_ns};
+  ASSERT_TRUE(find_libraries(&default_ns, somain_si.get(), needed_libs, 1, &loaded_prov, nullptr, 0,
+                             RTLD_LOCAL, nullptr, /*add_as_children=*/true, &namespaces))
+      << linker_get_error_buffer();
+  ASSERT_NE(nullptr, loaded_prov);
+  EXPECT_EQ(&apex_ns, loaded_prov->get_primary_namespace());
+  EXPECT_EQ(1u, apex_ns.dls_allocator().active_allocation_count());
+
+  const Elf64_Addr prov_rbias = loaded_prov->dls_bias();
+  ASSERT_NE(0u, prov_rbias);
+  EXPECT_FALSE(somain_si->has_deferred_copy_relocs());
+  EXPECT_TRUE(ProcMapsContainsVma(main_base + 4096, "", "r--p"));
+
+  // Verify somain's interposed .bss received the RELOCATED pointer from apex_ns!
+  EXPECT_EQ(0xa1b2c3d4e5f60718ULL, main_img->copy_bss_cross_copied[0]);
+  EXPECT_EQ(prov_rbias + 16, main_img->copy_bss_cross_copied[1]);
+  EXPECT_EQ(0xfeedfacecafebeefULL, main_img->copy_bss_cross_copied[2]);
+  EXPECT_EQ(reinterpret_cast<Elf64_Addr>(&main_img->copy_bss_cross_copied[1]),
+            main_img->got_cross_copied);
+
+  somain_si->remove_all_links();
+  loaded_prov->remove_all_links();
+  release_soinfo_dls(loaded_prov);
+  apex_ns.remove_soinfo(loaded_prov);
+  solist_remove_soinfo(loaded_prov);
+  EXPECT_EQ(0u, apex_ns.dls_allocator().slab_count());
+  ResetTestSolist(nullptr);
 }

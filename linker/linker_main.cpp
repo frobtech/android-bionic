@@ -38,6 +38,7 @@
 #include "linker_cfi.h"
 #include "linker_debug.h"
 #include "linker_debuggerd.h"
+#include "linker_dls.h"
 #include "linker_gdb_support.h"
 #include "linker_globals.h"
 #include "linker_phdr.h"
@@ -474,6 +475,9 @@ static ElfW(Addr) linker_main(KernelArgumentBlock& args, const char* exe_to_load
                       &namespaces)) {
     __linker_cannot_link(g_argv[0]);
   } else if (needed_libraries_count == 0) {
+    if (!g_is_ldd && !allocate_dls_batch({si}, false)) {
+      __linker_cannot_link(g_argv[0]);
+    }
     if (!si->link_image(SymbolLookupList(si), si, nullptr, nullptr)) {
       __linker_cannot_link(g_argv[0]);
     }

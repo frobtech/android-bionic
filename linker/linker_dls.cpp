@@ -44,6 +44,7 @@
 #include "linker.h"
 #include "linker_debug.h"
 #include "linker_globals.h"
+#include "linker_namespaces.h"
 #include "linker_soinfo.h"
 #include "linker_utils.h"
 #include "platform/bionic/page.h"
@@ -60,6 +61,10 @@ namespace {
 
 // Linux kernel ANON_VMA_NAME_MAX_LEN is 80 bytes including NUL.
 constexpr size_t kMaxAnonVmaNameLen = 79;
+
+// Intrusive doubly-linked list of live per-namespace DlsAllocator
+// instances (mutated under g_dl_mutex and walked by release_soinfo_dls()).
+constinit DlsAllocator* g_allocator_list_head = nullptr;
 
 bool IsValidVmaNameChar(char c) {
   const unsigned char uc = static_cast<unsigned char>(c);
@@ -120,10 +125,27 @@ std::string DlsAllocator::FormatVmaName(const std::string& ns_name) {
 
 DlsAllocator::DlsAllocator(const char* ns_name) {
   set_namespace_name(ns_name);
+  prev_allocator_ = nullptr;
+  next_allocator_ = g_allocator_list_head;
+  if (g_allocator_list_head != nullptr) {
+    g_allocator_list_head->prev_allocator_ = this;
+  }
+  g_allocator_list_head = this;
 }
 
 DlsAllocator::~DlsAllocator() {
   CHECK(allocations_.empty());
+  if (prev_allocator_ != nullptr) {
+    prev_allocator_->next_allocator_ = next_allocator_;
+  } else if (g_allocator_list_head == this) {
+    g_allocator_list_head = next_allocator_;
+  }
+  if (next_allocator_ != nullptr) {
+    next_allocator_->prev_allocator_ = prev_allocator_;
+  }
+  prev_allocator_ = nullptr;
+  next_allocator_ = nullptr;
+
   for (auto& slab : slabs_) {
     ReleaseSlabMapping(slab.get());
   }
@@ -526,3 +548,58 @@ std::vector<DlsAllocationSnapshot> DlsAllocator::GetAllocationSnapshots() const 
   return result;
 }
 #endif  // defined(LINKER_DLS_TEST)
+
+bool allocate_dls_batch(const std::vector<soinfo*>& soinfos, bool deterministic,
+                        address_space_params* reserved_space) {
+  std::vector<android_namespace_t*> ns_order;
+  std::unordered_map<android_namespace_t*, std::vector<soinfo*>> by_ns;
+
+  for (soinfo* si : soinfos) {
+    if (si == nullptr || si->pt_dls() == nullptr || si->dls_size() == 0 || si->dls_bias() != 0) {
+      continue;
+    }
+    android_namespace_t* ns = si->get_primary_namespace();
+    if (ns == nullptr) {
+      ns = &g_default_namespace;
+    }
+    auto [it, inserted] = by_ns.try_emplace(ns);
+    if (inserted) {
+      ns_order.push_back(ns);
+    }
+    it->second.push_back(si);
+  }
+
+  std::vector<soinfo*> allocated_so_far;
+  for (android_namespace_t* ns : ns_order) {
+    const auto& ns_batch = by_ns[ns];
+    if (!ns->dls_allocator().AllocateBatch(ns_batch, deterministic, reserved_space)) {
+      for (soinfo* rollback_si : allocated_so_far) {
+        release_soinfo_dls(rollback_si);
+      }
+      return false;
+    }
+    allocated_so_far.insert(allocated_so_far.end(), ns_batch.begin(), ns_batch.end());
+  }
+
+  return true;
+}
+
+void release_soinfo_dls(soinfo* si) {
+  if (si == nullptr || si->dls_bias() == 0) {
+    return;
+  }
+  android_namespace_t* ns = si->get_primary_namespace();
+  if (ns != nullptr) {
+    ns->dls_allocator().Release(si);
+    if (si->dls_bias() == 0) {
+      return;
+    }
+  }
+  for (DlsAllocator* alloc = g_allocator_list_head; alloc != nullptr;
+       alloc = alloc->next_registered_allocator()) {
+    alloc->Release(si);
+    if (si->dls_bias() == 0) {
+      return;
+    }
+  }
+}

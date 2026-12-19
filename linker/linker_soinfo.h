@@ -285,6 +285,9 @@ struct soinfo {
     if (ELF_ST_TYPE(s->st_info) == STT_GNU_IFUNC) {
       return call_ifunc_resolver(s->st_value + load_bias);
     }
+    if (s->st_shndx == SHN_DLS) {
+      return static_cast<ElfW(Addr)>(dls_bias() + s->st_value);
+    }
 
     return static_cast<ElfW(Addr)>(s->st_value + load_bias);
   }
@@ -450,7 +453,20 @@ struct soinfo {
   const ElfW(Relr)* dls_relr() const;
   size_t dls_relr_count() const;
 
+  void copy_dls_prototype();
+
+  bool has_completed_link_image() const { return is_image_linked(); }
+  void add_deferred_copy_reloc(void* dst, soinfo* def_si, const ElfW(Sym)* def_sym, size_t size);
+  bool has_deferred_copy_relocs() const;
+  [[nodiscard]] bool finalize_deferred_copy_relocs();
+
  private:
+  struct DeferredCopyReloc {
+    void* dst = nullptr;
+    soinfo* def_si = nullptr;
+    const ElfW(Sym)* def_sym = nullptr;
+    size_t size = 0;
+  };
   bool is_image_linked() const;
   void set_image_linked();
 
@@ -561,6 +577,8 @@ struct soinfo {
   size_t dls_size_ = 0;
   ElfW(Relr)* dls_relr_ = nullptr;
   size_t dls_relr_count_ = 0;
+  std::vector<DeferredCopyReloc> deferred_copy_relocs_;
+  bool defer_relro_protection_ = false;
 };
 
 // This function is used by dlvsym() to calculate hash of sym_ver
@@ -568,3 +586,7 @@ uint32_t calculate_elf_hash(const char* name);
 
 const ElfW(Sym)* soinfo_do_lookup(const char* name, const version_info* vi,
                                   soinfo** si_found_in, const SymbolLookupList& lookup_list);
+
+const ElfW(Sym)* soinfo_do_lookup_skip(const char* name, const version_info* vi,
+                                        const soinfo* skip_si, soinfo** si_found_in,
+                                        const SymbolLookupList& lookup_list);

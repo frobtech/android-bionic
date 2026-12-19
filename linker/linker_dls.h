@@ -115,6 +115,8 @@ class DlsAllocator {
   // Seals all current slabs so subsequent AllocateBatch() calls allocate a new slab.
   void Seal();
 
+  DlsAllocator* next_registered_allocator() const { return next_allocator_; }
+
   size_t slab_count() const { return slabs_.size(); }
   size_t active_allocation_count() const { return allocations_.size(); }
 
@@ -166,6 +168,8 @@ class DlsAllocator {
 #if defined(LINKER_DLS_TEST)
   size_t page_size_override_ = 0;
 #endif
+  DlsAllocator* prev_allocator_ = nullptr;
+  DlsAllocator* next_allocator_ = nullptr;
   std::vector<std::unique_ptr<Slab>> slabs_;
   Slab* active_slab_ = nullptr;
   std::unordered_map<soinfo*, Allocation> allocations_;
@@ -181,3 +185,12 @@ inline uintptr_t untag_dls_address(uintptr_t addr) {
   return untag_address(addr);
 #endif
 }
+
+// Groups unlinked modules in `soinfos` by their primary namespace and allocates
+// PT_DLS arena slices per namespace prior to link_image().
+[[nodiscard]] bool allocate_dls_batch(const std::vector<soinfo*>& soinfos,
+                                      bool deterministic = false,
+                                      address_space_params* reserved_space = nullptr);
+
+// Releases any PT_DLS slice owned by `si` during unload / teardown.
+void release_soinfo_dls(soinfo* si);

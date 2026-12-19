@@ -30,11 +30,14 @@
 
 #include <elf.h>
 #include <link.h>
+#include <string.h>
 
+#include <algorithm>
 #include <type_traits>
 
 #include "linker.h"
 #include "linker_debug.h"
+#include "linker_dls.h"
 #include "linker_globals.h"
 #include "linker_gnu_hash.h"
 #include "linker_phdr.h"
@@ -70,6 +73,8 @@ class Relocator {
   const char* si_strtab = nullptr;
   size_t si_strtab_size = 0;
   ElfW(Sym)* si_symtab = nullptr;
+  const ElfW(Phdr)* si_pt_dls = nullptr;
+  ElfW(Addr) si_dls_bias = 0;
 
   const VersionTracker& version_tracker;
   const SymbolLookupList& lookup_list;
@@ -176,10 +181,47 @@ __attribute__((always_inline))
 static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
   constexpr bool IsGeneral = Mode == RelocMode::General;
 
-  void* const rel_target = reinterpret_cast<void*>(
+  void* rel_target = reinterpret_cast<void*>(
       relocator.si->apply_memtag_if_mte_globals(reloc.r_offset + relocator.si->load_bias));
   const uint32_t r_type = ELFW(R_TYPE)(reloc.r_info);
   const uint32_t r_sym = ELFW(R_SYM)(reloc.r_info);
+
+  if (__predict_true(r_type != R_GENERIC_NONE)) {
+    if (const ElfW(Phdr)* ptr = relocator.si_pt_dls; ptr != nullptr && ptr->p_filesz > 0) {
+      size_t reloc_width = sizeof(ElfW(Addr));
+#if defined(__x86_64__)
+      if (r_type == R_X86_64_32 || r_type == R_X86_64_PC32) {
+        reloc_width = sizeof(Elf32_Addr);
+      }
+#endif
+#if defined(R_GENERIC_TLSDESC)
+      if (r_type == R_GENERIC_TLSDESC) {
+        reloc_width = sizeof(TlsDescriptor);
+      }
+#endif
+      if (r_type == R_GENERIC_COPY && r_sym != 0) {
+        reloc_width = std::max<size_t>(1, static_cast<size_t>(relocator.si_symtab[r_sym].st_size));
+      }
+      if (reloc.r_offset < ptr->p_vaddr && ptr->p_vaddr - reloc.r_offset < reloc_width) {
+        DL_ERR("relocation at 0x%zx (width %zu) straddles lower bound of PT_DLS in \"%s\"",
+               static_cast<size_t>(reloc.r_offset), reloc_width, relocator.si->get_realpath());
+        return false;
+      }
+      if (reloc.r_offset >= ptr->p_vaddr && reloc.r_offset - ptr->p_vaddr < ptr->p_filesz) {
+        const size_t rel_off = static_cast<size_t>(reloc.r_offset - ptr->p_vaddr);
+        if (relocator.si_dls_bias == 0 || ptr->p_filesz - rel_off < reloc_width) {
+          DL_ERR("relocation at 0x%zx (width %zu) straddles or lacks PT_DLS arena in \"%s\"",
+                 static_cast<size_t>(reloc.r_offset), reloc_width, relocator.si->get_realpath());
+          return false;
+        }
+#if defined(__aarch64__)
+        rel_target = reinterpret_cast<void*>(relocator.si_dls_bias + rel_off);
+#else
+        rel_target = reinterpret_cast<void*>(untag_dls_address(relocator.si_dls_bias) + rel_off);
+#endif
+      }
+    }
+  }
 
   soinfo* found_in = nullptr;
   const ElfW(Sym)* sym = nullptr;
@@ -324,7 +366,9 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
     // common in non-platform binaries.
     if (r_type == R_GENERIC_ABSOLUTE) {
       count_relocation_if<IsGeneral>(kRelocAbsolute);
-      if (found_in) sym_addr = found_in->apply_memtag_if_mte_globals(sym_addr);
+      if (found_in && (sym == nullptr || sym->st_shndx != SHN_DLS)) {
+        sym_addr = found_in->apply_memtag_if_mte_globals(sym_addr);
+      }
       const ElfW(Addr) result = sym_addr + get_addend_rel();
       LD_DEBUG(reloc && IsGeneral, "RELO ABSOLUTE %16p <- %16p %s",
                rel_target, reinterpret_cast<void*>(result), sym_name);
@@ -335,7 +379,9 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
       // document (IHI0044F) specifies that R_ARM_GLOB_DAT has an addend, but Bionic isn't adding
       // it.
       count_relocation_if<IsGeneral>(kRelocAbsolute);
-      if (found_in) sym_addr = found_in->apply_memtag_if_mte_globals(sym_addr);
+      if (found_in && (sym == nullptr || sym->st_shndx != SHN_DLS)) {
+        sym_addr = found_in->apply_memtag_if_mte_globals(sym_addr);
+      }
       const ElfW(Addr) result = sym_addr + get_addend_norel();
       LD_DEBUG(reloc && IsGeneral, "RELO GLOB_DAT %16p <- %16p %s",
                rel_target, reinterpret_cast<void*>(result), sym_name);
@@ -359,6 +405,18 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
       }
       LD_DEBUG(reloc && IsGeneral, "RELO RELATIVE %16p <- %16p",
                rel_target, reinterpret_cast<void*>(result));
+      *static_cast<ElfW(Addr)*>(rel_target) = result;
+      return true;
+    } else if (r_type == R_GENERIC_DLS_RELATIVE) {
+      if (__predict_false(relocator.si_pt_dls == nullptr || relocator.si_dls_bias == 0)) {
+        DL_ERR("DLS_RELATIVE relocation in \"%s\" without allocated PT_DLS segment",
+               relocator.si->get_realpath());
+        return false;
+      }
+      count_relocation_if<IsGeneral>(kRelocRelative);
+      const ElfW(Addr) result = relocator.si_dls_bias + get_addend_rel();
+      LD_DEBUG(reloc && IsGeneral, "RELO DLS_RELATIVE %16p <- %16p", rel_target,
+               reinterpret_cast<void*>(result));
       *static_cast<ElfW(Addr)*>(rel_target) = result;
       return true;
     }
@@ -402,6 +460,61 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
       // Bionic only supports PIE executables, so copy relocations aren't supported. The ARM and
       // AArch64 ABI documents only allow them for ET_EXEC (non-PIE) objects. See IHI0056B and
       // IHI0044F.
+      //
+      // The exception is an executable's copy relocation for a variable that a shared
+      // library defines in its PT_DLS segment (SHN_DLS): the initial bytes are copied from
+      // def_si->dls_bias() + def_sym->st_value.
+      if (relocator.si->is_main_executable() && r_sym != 0) {
+        const version_info* vi = nullptr;
+        if (!relocator.si->lookup_version_info(relocator.version_tracker, r_sym, sym_name, &vi)) {
+          return false;
+        }
+        soinfo* def_si = nullptr;
+        const ElfW(Sym)* def_sym =
+            soinfo_do_lookup_skip(sym_name, vi, relocator.si, &def_si, relocator.lookup_list);
+        if (def_si != nullptr && def_sym != nullptr && def_sym->st_shndx == SHN_DLS) {
+          const size_t dst_size = static_cast<size_t>(relocator.si_symtab[r_sym].st_size);
+          const size_t src_size = static_cast<size_t>(def_sym->st_size);
+          const unsigned char def_type = ELF_ST_TYPE(def_sym->st_info);
+          if (def_type != STT_OBJECT && def_type != STT_NOTYPE) {
+            DL_ERR("symbol \"%s\" in \"%s\" has invalid SHN_DLS definition", sym_name,
+                   def_si->get_realpath());
+            return false;
+          }
+          if (def_si->pt_dls() == nullptr || (def_si->dls_size() > 0 && def_si->dls_bias() == 0) ||
+              def_sym->st_value > def_si->dls_size() ||
+              src_size > def_si->dls_size() - def_sym->st_value) {
+            DL_ERR("COPY relocation for \"%s\" in \"%s\" exceeds PT_DLS bounds in \"%s\"", sym_name,
+                   relocator.si->get_realpath(), def_si->get_realpath());
+            return false;
+          }
+          const size_t copy_size = std::min(dst_size, src_size);
+          if (def_si->is_linked() || def_si->has_completed_link_image()) {
+            const ElfW(Addr) resolved_src = def_si->resolve_symbol_address(def_sym);
+#if defined(__aarch64__)
+            const void* src_ptr = reinterpret_cast<const void*>(resolved_src);
+#else
+            const void* src_ptr = reinterpret_cast<const void*>(untag_dls_address(resolved_src));
+#endif
+            if (copy_size > 0) {
+              memcpy(rel_target, src_ptr, copy_size);
+            }
+            LD_DEBUG(reloc && IsGeneral, "RELO COPY %16p <- %16p (%zu bytes) %s", rel_target,
+                     src_ptr, copy_size, sym_name);
+          } else {
+            // Bionic links each local_group breadth-first starting from the root
+            // executable, so def_si's arena has not yet copied/relocated its
+            // prototype when the executable's relocations run. Defer the memcpy
+            // (and executable GNU RELRO protection) until def_si completes
+            // link_image() at the end of the local_group pass.
+            relocator.si->add_deferred_copy_reloc(rel_target, def_si, def_sym, copy_size);
+            LD_DEBUG(reloc && IsGeneral, "RELO COPY (deferred) %16p <- \"%s\"+0x%zx (%zu bytes) %s",
+                     rel_target, def_si->get_realpath(), static_cast<size_t>(def_sym->st_value),
+                     copy_size, sym_name);
+          }
+          break;
+        }
+      }
       DL_ERR("%s COPY relocations are not supported", relocator.si->get_realpath());
       return false;
     case R_GENERIC_TLS_TPREL:
@@ -615,6 +728,8 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
   relocator.si_strtab = strtab_;
   relocator.si_strtab_size = is_lp64_or_has_min_version(1) ? strtab_size_ : SIZE_MAX;
   relocator.si_symtab = symtab_;
+  relocator.si_pt_dls = pt_dls();
+  relocator.si_dls_bias = dls_bias();
   relocator.tlsdesc_args = &tlsdesc_args_;
   relocator.tls_tp_base = __libc_shared_globals()->static_tls_layout.offset_thread_pointer();
 
@@ -624,7 +739,22 @@ bool soinfo::relocate(const SymbolLookupList& lookup_list) {
     LD_DEBUG(reloc, "[ relocating %s relr ]", get_realpath());
     const ElfW(Relr)* begin = relr_;
     const ElfW(Relr)* end = relr_ + relr_count_;
-    if (!relocate_relr(begin, end, load_bias, should_tag_memtag_globals())) {
+    if (!relocate_relr(begin, end, load_bias, should_tag_memtag_globals(), load_bias, true,
+                       pt_dls(), dls_bias(), get_realpath())) {
+      return false;
+    }
+  }
+
+  if (dls_relr() != nullptr && !is_linker()) {
+    if (pt_dls() == nullptr || (dls_relr_count() > 0 && dls_bias() == 0)) {
+      DL_ERR("DT_DLS_RELR in \"%s\" without allocated PT_DLS segment", get_realpath());
+      return false;
+    }
+    LD_DEBUG(reloc, "[ relocating %s dls_relr ]", get_realpath());
+    const ElfW(Relr)* begin = dls_relr();
+    const ElfW(Relr)* end = dls_relr() + dls_relr_count();
+    if (!relocate_relr(begin, end, load_bias, should_tag_memtag_globals(), dls_bias(), false,
+                       pt_dls(), dls_bias(), get_realpath())) {
       return false;
     }
   }

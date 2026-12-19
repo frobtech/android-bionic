@@ -141,7 +141,13 @@ int get_application_target_sdk_version();
 ElfW(Versym) find_verdef_version_index(const soinfo* si, const version_info* vi);
 bool validate_verdef_section(const soinfo* si);
 bool relocate_relr(const ElfW(Relr) * begin, const ElfW(Relr) * end, ElfW(Addr) load_bias,
-                   bool has_memtag_globals);
+                   bool has_memtag_globals, ElfW(Addr) addend_bias, bool tag_value_from_mte_globals,
+                   const ElfW(Phdr)* pt_dls = nullptr, ElfW(Addr) dls_bias = 0,
+                   const char* realpath = nullptr);
+inline bool relocate_relr(const ElfW(Relr)* begin, const ElfW(Relr)* end, ElfW(Addr) load_bias,
+                          bool has_memtag_globals) {
+  return relocate_relr(begin, end, load_bias, has_memtag_globals, load_bias, true);
+}
 
 struct platform_properties {
 #if defined(__aarch64__)
