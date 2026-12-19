@@ -250,7 +250,9 @@ struct soinfo {
   void call_pre_init_constructors();
   bool prelink_image(bool deterministic_memtag_globals = false);
   bool link_image(const SymbolLookupList& lookup_list, soinfo* local_group_root,
-                  const android_dlextinfo* extinfo, size_t* relro_fd_offset);
+                  const android_dlextinfo* extinfo, size_t* relro_fd_offset,
+                  bool defer_finish = false);
+  bool finish_link_image(const android_dlextinfo* extinfo, size_t* relro_fd_offset);
   bool protect_relro();
   bool protect_16kib_app_compat_code();
   bool protect_16kib_app_compat_rwx_mode();

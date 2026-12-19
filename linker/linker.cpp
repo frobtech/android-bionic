@@ -3254,7 +3254,8 @@ bool soinfo::prelink_image(bool dlext_use_relro) {
 }
 
 bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group_root,
-                        const android_dlextinfo* extinfo, size_t* relro_fd_offset) {
+                        const android_dlextinfo* extinfo, size_t* relro_fd_offset,
+                        bool defer_finish) {
   if (is_image_linked()) {
     // already linked.
     return true;
@@ -3280,15 +3281,26 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
 
   LD_DEBUG(any, "[ finished linking %s ]", get_realpath());
 
-  // We can also turn on GNU RELRO protection if we're not linking the dynamic linker
-  // itself --- it can't make system calls yet, and will have to call protect_relro later.
-  if (!is_linker() && !protect_relro()) {
+  // Now that we've finished relocating we can apply execute permission to code segments in compat
+  // loaded binaries, and remove write permission from .text and GNU RELRO in RX|RW compat mode.
+  if (!protect_16kib_app_compat_code()) {
     return false;
   }
 
-  // Now that we've finished linking we can apply execute permission to code segments in compat
-  // loaded binaries, and remove write permission from .text and GNU RELRO in RX|RW compat mode.
-  if (!protect_16kib_app_compat_code()) {
+  ++g_module_load_counter;
+  notify_gdb_of_load(this);
+  set_image_linked();
+
+  if (defer_finish) {
+    return true;
+  }
+  return finish_link_image(extinfo, relro_fd_offset);
+}
+
+bool soinfo::finish_link_image(const android_dlextinfo* extinfo, size_t* relro_fd_offset) {
+  // We can also turn on GNU RELRO protection if we're not linking the dynamic linker
+  // itself --- it can't make system calls yet, and will have to call protect_relro later.
+  if (!is_linker() && !protect_relro()) {
     return false;
   }
 
@@ -3314,9 +3326,6 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
     }
   }
 
-  ++g_module_load_counter;
-  notify_gdb_of_load(this);
-  set_image_linked();
   return true;
 }
 
