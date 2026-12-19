@@ -1451,3 +1451,89 @@ genrule {
     name: "tests_notice_check",
     defaults: ["bionic_notice_check_defaults"],
 }
+
+// Hand-marked PT_DLS dynamic PIE test (arm64 devices only, until the compiler
+// emits DLS for -fPIE). The library is linked with -z dls whenever
+// SOONG_USE_DLS is set; the executable gets its own PT_DLS only in the
+// libraries + executables configuration (SOONG_USE_DLS_EXECUTABLES), and
+// otherwise the link, without -z dls, turns its .dlsdata/.dlsbss into ordinary
+// data. Either way, both cross-module references go through the GOT with no
+// R_AARCH64_COPY. Exit status 0 is success.
+//
+// Each of these tests is a plain executable (not a GTest) installed with its
+// library next to it: /data/nativetest64/<name>/<name>.
+cc_test_library {
+    name: "libdls_pie_test",
+    defaults: ["bionic_tests_defaults"],
+    host_supported: false,
+    gtest: false,
+    enabled: false,
+    arch: {
+        arm64: {
+            enabled: true,
+            srcs: ["libs/dls_pie_test_lib.S"],
+        },
+    },
+    // exe_dls_var is defined by the executable.
+    allow_undefined_symbols: true,
+}
+
+cc_test {
+    name: "dls_pie_test",
+    defaults: ["bionic_tests_defaults"],
+    host_supported: false,
+    gtest: false,
+    auto_gen_config: false,
+    enabled: false,
+    arch: {
+        arm64: {
+            enabled: true,
+            srcs: ["libs/dls_pie_test_main.S"],
+        },
+    },
+    shared_libs: ["libdls_pie_test"],
+    data_libs: ["libdls_pie_test"],
+}
+
+// An ifunc resolver that reads a hidden global of its own library, reached both
+// by a symbolic relocation in the executable (processed before the library is
+// relocated) and by an R_*_IRELATIVE relocation in the library. With
+// SOONG_USE_DLS the global is in the library's PT_DLS. Exit status 0 is success.
+cc_test_library {
+    name: "libdls_ifunc_test",
+    defaults: ["bionic_tests_defaults"],
+    gtest: false,
+    srcs: ["libs/dls_ifunc_test_lib.c"],
+}
+
+cc_test {
+    name: "dls_ifunc_test",
+    defaults: ["bionic_tests_defaults"],
+    gtest: false,
+    auto_gen_config: false,
+    srcs: ["libs/dls_ifunc_test_main.c"],
+    shared_libs: ["libdls_ifunc_test"],
+    data_libs: ["libdls_ifunc_test"],
+}
+
+// A dynamic executable and a library that read and write each other's data.
+// With SOONG_USE_DLS the library has a PT_DLS; with SOONG_USE_DLS_EXECUTABLES
+// the executable has one too. Exit status 0 is success.
+cc_test_library {
+    name: "libdls_exe_test",
+    defaults: ["bionic_tests_defaults"],
+    gtest: false,
+    srcs: ["libs/dls_exe_test_lib.c"],
+    // dls_exe_counter is defined by the executable.
+    allow_undefined_symbols: true,
+}
+
+cc_test {
+    name: "dls_exe_test",
+    defaults: ["bionic_tests_defaults"],
+    gtest: false,
+    auto_gen_config: false,
+    srcs: ["libs/dls_exe_test_main.c"],
+    shared_libs: ["libdls_exe_test"],
+    data_libs: ["libdls_exe_test"],
+}
