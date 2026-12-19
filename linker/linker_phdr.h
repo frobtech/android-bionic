@@ -48,6 +48,7 @@
 
 static constexpr size_t kCompatPageSize = 0x1000;
 static constexpr size_t kVmaNameLimit = 80;
+static constexpr size_t kMaxDlsAlignment = 64 * 1024;
 
 class ElfReader {
  public:
@@ -74,12 +75,14 @@ class ElfReader {
   ElfW(Addr) compat_code_start() const { return compat_code_start_; }
   ElfW(Addr) compat_code_size() const { return compat_code_size_; }
   std::shared_ptr<GnuPropertySection> note_gnu_property() const { return note_gnu_property_; }
+  const ElfW(Phdr)* pt_dls() const { return pt_dls_; }
 
  private:
   [[nodiscard]] bool ReadElfHeader();
   [[nodiscard]] bool VerifyElfHeader();
   [[nodiscard]] bool ReadProgramHeaders();
   [[nodiscard]] bool CheckProgramHeaderAlignment();
+  [[nodiscard]] bool CheckDlsSegment();
   [[nodiscard]] bool ReadSectionHeaders();
   [[nodiscard]] bool ReadDynamicSection();
   [[nodiscard]] bool ReadPadSegmentNote();
@@ -145,6 +148,9 @@ class ElfReader {
   // Loaded phdr.
   const ElfW(Phdr)* loaded_phdr_;
 
+  // Optional PT_DLS program header.
+  const ElfW(Phdr)* pt_dls_ = nullptr;
+
   // Is map owned by the caller
   bool mapped_by_caller_;
 
@@ -199,6 +205,9 @@ int phdr_table_get_arm_exidx(const ElfW(Phdr)* phdr_table, size_t phdr_count, El
 void phdr_table_get_dynamic_section(const ElfW(Phdr)* phdr_table, size_t phdr_count,
                                     ElfW(Addr) load_bias, ElfW(Dyn)** dynamic,
                                     ElfW(Word)* dynamic_flags);
+
+bool phdr_table_get_dls_segment(const ElfW(Phdr)* phdr_table, size_t phdr_count, const char* name,
+                                const ElfW(Phdr)** out_phdr);
 
 const char* phdr_table_get_interpreter_name(const ElfW(Phdr)* phdr_table, size_t phdr_count,
                                             ElfW(Addr) load_bias);

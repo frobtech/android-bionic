@@ -123,6 +123,17 @@ static inline bool lookup_symbol(Relocator& relocator, uint32_t r_sym, const cha
       DL_ERR("cannot locate symbol \"%s\" referenced by \"%s\"...", sym_name, relocator.si->get_realpath());
       return false;
     }
+  } else if (__predict_false((*sym)->st_shndx == SHN_DLS)) {
+    const unsigned char sym_type = ELF_ST_TYPE((*sym)->st_info);
+    if (*found_in == nullptr || (*found_in)->pt_dls() == nullptr ||
+        (sym_type != STT_OBJECT && sym_type != STT_NOTYPE) ||
+        (*sym)->st_value > (*found_in)->pt_dls()->p_memsz ||
+        (*sym)->st_size > (*found_in)->pt_dls()->p_memsz - (*sym)->st_value ||
+        ((*found_in)->dls_size() > 0 && (*found_in)->dls_bias() == 0)) {
+      DL_ERR("symbol \"%s\" in \"%s\" has invalid SHN_DLS definition", sym_name,
+             *found_in != nullptr ? (*found_in)->get_realpath() : "<unknown>");
+      return false;
+    }
   }
 
   count_relocation_if<DoLogging>(kRelocSymbol);

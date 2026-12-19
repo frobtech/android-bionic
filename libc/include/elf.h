@@ -255,6 +255,24 @@ typedef Elf64_Xword Elf64_Relr;
 #define R_RISCV_TLSDESC_ADD_LO12 64
 #define R_RISCV_TLSDESC_CALL 65
 
+/*
+ * Provisional generic ELF dynamically linked storage (SHF_DLS / PT_DLS)
+ * constants. Kept private to bionic/linker builds and hidden from NDK and
+ * external consumers until gABI and psABI numbers are formally assigned.
+ */
+#if !defined(__ANDROID_NDK__) && (defined(_LIBC) || defined(__BIONIC_DLS_EXPERIMENTAL))
+#define SHF_DLS 0x4000
+#define PT_DLS 8
+#define SHN_DLS 0xfff3
+#define DT_DLS_RELR 42
+#define DT_DLS_RELRSZ 43
+#define R_386_DLS_RELATIVE 44
+#define R_X86_64_DLS_RELATIVE 52
+#define R_RISCV_DLS_RELATIVE 66
+#define R_ARM_DLS_RELATIVE 177
+#define R_AARCH64_DLS_RELATIVE 1033
+#endif
+
 /* https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#program-header-table */
 #define PT_RISCV_ATTRIBUTES 0x70000003
 

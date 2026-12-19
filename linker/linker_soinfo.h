@@ -438,6 +438,18 @@ struct soinfo {
     note_gnu_property_ = note_gnu_property;
   }
 
+  const ElfW(Phdr)* pt_dls() const;
+  void set_pt_dls(const ElfW(Phdr)* phdr);
+
+  ElfW(Addr) dls_bias() const;
+  void set_dls_bias(ElfW(Addr) bias);
+
+  size_t dls_size() const;
+  void set_dls_size(size_t size);
+
+  const ElfW(Relr)* dls_relr() const;
+  size_t dls_relr_count() const;
+
  private:
   bool is_image_linked() const;
   void set_image_linked();
@@ -542,6 +554,13 @@ struct soinfo {
 #ifdef RELEASE_ZYGOTE_AWARE_PAGE_TABLE_SHARING
   std::vector<std::string> alias_sonames_;
 #endif
+
+  // version >= 7
+  const ElfW(Phdr)* pt_dls_ = nullptr;
+  ElfW(Addr) dls_bias_ = 0;
+  size_t dls_size_ = 0;
+  ElfW(Relr)* dls_relr_ = nullptr;
+  size_t dls_relr_count_ = 0;
 };
 
 // This function is used by dlvsym() to calculate hash of sym_ver

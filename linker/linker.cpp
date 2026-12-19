@@ -596,6 +596,7 @@ class LoadTask {
       si_->set_compat_code_size(elf_reader.compat_code_size());
     }
     si_->set_note_gnu_property(elf_reader.note_gnu_property());
+    si_->set_pt_dls(elf_reader.pt_dls());
 
     return true;
   }
@@ -2282,6 +2283,16 @@ bool do_dlsym(void* handle,
         }
         void* tls_block = get_tls_block_for_this_thread(tls_module, /*should_alloc=*/true);
         *symbol = static_cast<char*>(tls_block) + sym->st_value;
+      } else if (__predict_false(sym->st_shndx == SHN_DLS)) {
+        if (found->pt_dls() == nullptr || (type != STT_OBJECT && type != STT_NOTYPE) ||
+            sym->st_value > found->pt_dls()->p_memsz ||
+            sym->st_size > found->pt_dls()->p_memsz - sym->st_value ||
+            (found->dls_size() > 0 && found->dls_bias() == 0)) {
+          DL_SYM_ERR("SHN_DLS symbol \"%s\" in \"%s\" lacks valid PT_DLS arena", sym_name,
+                     found->get_realpath());
+          return false;
+        }
+        *symbol = reinterpret_cast<void*>(found->resolve_symbol_address(sym));
       } else if (__libc_mte_enabled() && section_readable()) {
         *symbol = get_tagged_address(reinterpret_cast<void*>(found->resolve_symbol_address(sym)));
       } else {
@@ -2815,12 +2826,23 @@ bool soinfo::prelink_image(bool dlext_use_relro) {
     tls_->segment = tls_segment;
   }
 
+  if (!phdr_table_get_dls_segment(phdr, phnum, get_realpath(), &pt_dls_)) {
+    return false;
+  }
+  if (pt_dls_ != nullptr) {
+    CHECK(!relocating_linker && "PT_DLS not supported in loader");
+    dls_size_ = pt_dls_->p_memsz;
+  }
+
   // Extract useful information from dynamic section.
   // Note that: "Except for the DT_NULL element at the end of the array,
   // and the relative order of DT_NEEDED elements, entries may appear in any order."
   //
   // source: http://www.sco.com/developers/gabi/1998-04-29/ch5.dynamic.html
   uint32_t needed_count = 0;
+  bool has_dt_dls_relr = false;
+  bool has_dt_dls_relrsz = false;
+  ElfW(Addr) dt_dls_relr_vaddr = 0;
   for (ElfW(Dyn)* d = dynamic; d->d_tag != DT_NULL; ++d) {
     LD_DEBUG(dynamic, "dynamic entry @%p: d_tag=%p, d_val=%p",
              d, reinterpret_cast<void*>(d->d_tag), reinterpret_cast<void*>(d->d_un.d_val));
@@ -3030,6 +3052,22 @@ bool soinfo::prelink_image(bool dlext_use_relro) {
         }
         break;
 
+      case DT_DLS_RELR:
+        has_dt_dls_relr = true;
+        dt_dls_relr_vaddr = d->d_un.d_ptr;
+        dls_relr_ = reinterpret_cast<ElfW(Relr)*>(load_bias + d->d_un.d_ptr);
+        break;
+
+      case DT_DLS_RELRSZ:
+        has_dt_dls_relrsz = true;
+        if (d->d_un.d_val % sizeof(ElfW(Relr)) != 0) {
+          DL_ERR("invalid DT_DLS_RELRSZ: %zd in \"%s\"", static_cast<size_t>(d->d_un.d_val),
+                 get_realpath());
+          return false;
+        }
+        dls_relr_count_ = d->d_un.d_val / sizeof(ElfW(Relr));
+        break;
+
       // Ignored (see DT_RELCOUNT comments for details).
       // There is no DT_RELRCOUNT specifically because it would only be ignored.
       case DT_ANDROID_RELRCOUNT:
@@ -3218,6 +3256,36 @@ bool soinfo::prelink_image(bool dlext_use_relro) {
     return false;
   }
 
+  if (has_dt_dls_relr != has_dt_dls_relrsz) {
+    DL_ERR("incomplete DT_DLS_RELR/DT_DLS_RELRSZ pair in \"%s\"", get_realpath());
+    return false;
+  }
+  if (has_dt_dls_relr && pt_dls_ == nullptr) {
+    DL_ERR("DT_DLS_RELR in \"%s\" without PT_DLS segment", get_realpath());
+    return false;
+  }
+  if (has_dt_dls_relr && dls_relr_count_ > 0) {
+    const size_t dls_relr_bytes = dls_relr_count_ * sizeof(ElfW(Relr));
+    ElfW(Addr) dls_relr_end = 0;
+    bool in_readable_load = false;
+    if (!__builtin_add_overflow(dt_dls_relr_vaddr, dls_relr_bytes, &dls_relr_end)) {
+      for (size_t i = 0; i < phnum; ++i) {
+        const ElfW(Phdr)& seg = phdr[i];
+        ElfW(Addr) seg_end = 0;
+        if (seg.p_type == PT_LOAD && (seg.p_flags & PF_R) != 0 &&
+            !__builtin_add_overflow(seg.p_vaddr, seg.p_filesz, &seg_end) &&
+            dt_dls_relr_vaddr >= seg.p_vaddr && dls_relr_end <= seg_end) {
+          in_readable_load = true;
+          break;
+        }
+      }
+    }
+    if (!in_readable_load) {
+      DL_ERR("DT_DLS_RELR table [0x%zx, +0x%zx) in \"%s\" is not within a readable PT_LOAD segment",
+             static_cast<size_t>(dt_dls_relr_vaddr), dls_relr_bytes, get_realpath());
+      return false;
+    }
+  }
   // Second pass - parse entries relying on strtab. Skip this while relocating the linker so as to
   // avoid doing heap allocations until later in the linker's initialization.
   if (!relocating_linker) {

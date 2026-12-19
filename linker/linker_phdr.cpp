@@ -183,6 +183,7 @@ bool ElfReader::Read(const char* name, int fd, off64_t file_offset, off64_t file
       ReadProgramHeaders() &&
       CheckProgramHeaderAlignment() &&
       ReadSectionHeaders() &&
+      CheckDlsSegment() &&
       ReadDynamicSection() &&
       ReadPadSegmentNote()) {
     did_read_ = true;
@@ -583,6 +584,87 @@ bool ElfReader::CheckProgramHeaderAlignment() {
 
   if (kPageSize == 16 * 1024) FixMinAlignFor16KiB();
 
+  return true;
+}
+
+bool phdr_table_get_dls_segment(const ElfW(Phdr)* phdr_table, size_t phdr_count, const char* name,
+                                const ElfW(Phdr)** out_phdr) {
+  const ElfW(Phdr)* found = nullptr;
+  for (size_t i = 0; i < phdr_count; ++i) {
+    const ElfW(Phdr)* phdr = &phdr_table[i];
+    if (phdr->p_type != PT_DLS) {
+      continue;
+    }
+    if (found != nullptr) {
+      DL_ERR("\"%s\" has multiple PT_DLS program headers", name);
+      return false;
+    }
+    if (phdr->p_filesz > phdr->p_memsz) {
+      DL_ERR("\"%s\" PT_DLS p_filesz (0x%zx) > p_memsz (0x%zx)", name,
+             static_cast<size_t>(phdr->p_filesz), static_cast<size_t>(phdr->p_memsz));
+      return false;
+    }
+    if ((phdr->p_align & (phdr->p_align - 1)) != 0) {
+      DL_ERR("\"%s\" PT_DLS p_align (0x%zx) is not a power of 2", name,
+             static_cast<size_t>(phdr->p_align));
+      return false;
+    }
+    if (phdr->p_align > kMaxDlsAlignment) {
+      DL_ERR("\"%s\" PT_DLS p_align (0x%zx) exceeds maximum supported alignment (0x%zx)", name,
+             static_cast<size_t>(phdr->p_align), kMaxDlsAlignment);
+      return false;
+    }
+    if (phdr->p_filesz > 0) {
+      ElfW(Addr) proto_end = 0;
+      if (__builtin_add_overflow(phdr->p_vaddr, phdr->p_filesz, &proto_end)) {
+        DL_ERR("\"%s\" PT_DLS virtual range overflows", name);
+        return false;
+      }
+      bool in_readable_load_segment = false;
+      for (size_t j = 0; j < phdr_count; ++j) {
+        const ElfW(Phdr)* load_phdr = &phdr_table[j];
+        if (load_phdr->p_type != PT_LOAD || (load_phdr->p_flags & PF_R) == 0) {
+          continue;
+        }
+        ElfW(Addr) load_file_end = 0;
+        if (!__builtin_add_overflow(load_phdr->p_vaddr, load_phdr->p_filesz, &load_file_end) &&
+            phdr->p_vaddr >= load_phdr->p_vaddr && proto_end <= load_file_end) {
+          in_readable_load_segment = true;
+          break;
+        }
+      }
+      if (!in_readable_load_segment) {
+        DL_ERR(
+            "\"%s\" PT_DLS prototype [0x%zx, +0x%zx) is not within a readable PT_LOAD "
+            "segment",
+            name, static_cast<size_t>(phdr->p_vaddr), static_cast<size_t>(phdr->p_filesz));
+        return false;
+      }
+    }
+    found = phdr;
+  }
+
+  *out_phdr = found;
+  return true;
+}
+
+bool ElfReader::CheckDlsSegment() {
+  const ElfW(Phdr)* dls = nullptr;
+  if (!phdr_table_get_dls_segment(phdr_table_, phdr_num_, name_.c_str(), &dls)) {
+    return false;
+  }
+  if (dls != nullptr && dls->p_filesz > 0) {
+    off64_t range_start = 0;
+    off64_t range_end = 0;
+    if (!safe_add(&range_start, file_offset_, dls->p_offset) ||
+        !safe_add(&range_end, range_start, dls->p_filesz) || range_start < 0 ||
+        range_end > file_size_) {
+      DL_ERR("\"%s\" has invalid PT_DLS file offset/size: 0x%zx/0x%zx", name_.c_str(),
+             static_cast<size_t>(dls->p_offset), static_cast<size_t>(dls->p_filesz));
+      return false;
+    }
+  }
+  pt_dls_ = dls;
   return true;
 }
 
@@ -1728,6 +1810,18 @@ bool ElfReader::CheckPhdr(ElfW(Addr) loaded) {
     ElfW(Addr) seg_end = phdr->p_filesz + seg_start;
     if (seg_start <= loaded && loaded_end <= seg_end) {
       loaded_phdr_ = reinterpret_cast<const ElfW(Phdr)*>(loaded);
+      if (pt_dls_ != nullptr) {
+        const ElfW(Phdr)* original_pt_dls = pt_dls_;
+        pt_dls_ = &loaded_phdr_[pt_dls_ - phdr_table_];
+        if (pt_dls_->p_type != PT_DLS || pt_dls_->p_flags != original_pt_dls->p_flags ||
+            pt_dls_->p_vaddr != original_pt_dls->p_vaddr ||
+            pt_dls_->p_memsz != original_pt_dls->p_memsz ||
+            pt_dls_->p_filesz != original_pt_dls->p_filesz ||
+            pt_dls_->p_align != original_pt_dls->p_align) {
+          DL_ERR("\"%s\" loaded PT_DLS segment does not match file header", name_.c_str());
+          return false;
+        }
+      }
       return true;
     }
   }

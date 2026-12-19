@@ -201,7 +201,7 @@ soinfo::soinfo(android_namespace_t* ns, const char* realpath, const struct stat*
   }
 
   flags_ = FLAG_SOINFO_HAS_VERSION;
-  version_ = 6; // See is_lp64_or_has_min_version().
+  version_ = 7;  // See is_lp64_or_has_min_version().
 
   if (file_stat != nullptr) {
     this->st_dev_ = file_stat->st_dev;
@@ -854,4 +854,40 @@ uint32_t SymbolName::gnu_hash() {
   }
 
   return gnu_hash_;
+}
+
+const ElfW(Phdr)* soinfo::pt_dls() const {
+  return is_lp64_or_has_min_version(7) ? pt_dls_ : nullptr;
+}
+
+void soinfo::set_pt_dls(const ElfW(Phdr)* phdr) {
+  CHECK(is_lp64_or_has_min_version(7));
+  pt_dls_ = phdr;
+  dls_size_ = phdr != nullptr ? phdr->p_memsz : 0;
+}
+
+ElfW(Addr) soinfo::dls_bias() const {
+  return is_lp64_or_has_min_version(7) ? dls_bias_ : 0;
+}
+
+void soinfo::set_dls_bias(ElfW(Addr) bias) {
+  CHECK(is_lp64_or_has_min_version(7));
+  dls_bias_ = bias;
+}
+
+size_t soinfo::dls_size() const {
+  return is_lp64_or_has_min_version(7) ? dls_size_ : 0;
+}
+
+void soinfo::set_dls_size(size_t size) {
+  CHECK(is_lp64_or_has_min_version(7));
+  dls_size_ = size;
+}
+
+const ElfW(Relr)* soinfo::dls_relr() const {
+  return is_lp64_or_has_min_version(7) ? dls_relr_ : nullptr;
+}
+
+size_t soinfo::dls_relr_count() const {
+  return is_lp64_or_has_min_version(7) ? dls_relr_count_ : 0;
 }

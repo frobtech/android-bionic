@@ -44,6 +44,7 @@ cc_defaults {
 
 // Flags used by both the linker and linker_wrapper on the host.
 linker_common_flags = [
+    "-D__BIONIC_DLS_EXPERIMENTAL",
     "-fno-stack-protector",
     "-Wstrict-overflow=5",
     "-fvisibility=hidden",
@@ -528,6 +529,7 @@ cc_test {
     isolated: true,
 
     cflags: [
+        "-D__BIONIC_DLS_EXPERIMENTAL",
         "-g",
         "-Wunused",
     ],
@@ -606,8 +608,66 @@ cc_benchmark {
     },
 }
 
+cc_test {
+    name: "linker-dls-tests",
+    test_suites: ["device-tests"],
+    compile_multilib: "64",
+
+    cflags: linker_common_flags + [
+        "-DLINKER_DLS_TEST",
+        "-g",
+    ],
+
+    include_dirs: ["bionic/libc"],
+
+    srcs: [
+        "linker_dls_test.cpp",
+        "linker_dls_test_stubs.cpp",
+
+        ":elf_note_sources",
+        "linker.cpp",
+        "linker_block_allocator.cpp",
+        "linker_debug.cpp",
+        "linker_dlwarning.cpp",
+        "linker_globals.cpp",
+        "linker_mapped_file_fragment.cpp",
+        "linker_namespaces.cpp",
+        "linker_note_gnu_property.cpp",
+        "linker_phdr.cpp",
+        "linker_phdr_16kib_compat.cpp",
+        "linker_relocate.cpp",
+        "linker_sdk_versions.cpp",
+        "linker_soinfo.cpp",
+        "linker_transparent_hugepage_support.cpp",
+        "linker_utils.cpp",
+
+        ":libc_sources_arc4random",
+    ],
+
+    static_libs: [
+        "libasync_safe",
+        "libbase",
+        "liblog_for_runtime_apex",
+        "libmeminfo",
+        "libprocinfo",
+        "libziparchive",
+    ],
+
+    arch: {
+        arm: {
+            srcs: ["arch/arm_neon/linker_gnu_hash_neon.cpp"],
+        },
+        arm64: {
+            srcs: ["arch/arm_neon/linker_gnu_hash_neon.cpp"],
+        },
+    },
+}
+
 cc_fuzz {
     name: "ElfReader_fuzzer",
+    cflags: [
+        "-D__BIONIC_DLS_EXPERIMENTAL",
+    ],
     srcs: [
         "ElfReader_fuzzer.cpp",
         "linker.cpp",
