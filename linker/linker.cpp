@@ -2409,6 +2409,7 @@ int do_dlclose(void* handle) {
          handle,
          si->get_realpath(),
          si);
+  verify_soinfo_dls_canaries(si);
   soinfo_unload(si);
   LD_LOG(kLogDlopen,
          "dlclose(handle=%p) ... done",

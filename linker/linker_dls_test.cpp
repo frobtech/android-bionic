@@ -674,6 +674,9 @@ TEST(DlsAllocatorTest, PrototypeCopyIsPlainMemcpyOfWholeFileImage) {
 
   android_namespace_t ns;
   ns.set_name("copy_ns");
+  DlsHardeningConfig cfg;
+  cfg.canary_redzones = false;
+  ns.dls_allocator().set_hardening_config(cfg);
 
   // A mostly-zero image: a few non-zero bytes separated by zero runs of several
   // pages, with zero bytes at both ends.
@@ -2246,4 +2249,100 @@ TEST(DlsLinkerIntegrationTest, CrossNamespaceCopyReloc) {
   solist_remove_soinfo(loaded_prov);
   EXPECT_EQ(0u, apex_ns.dls_allocator().slab_count());
   ResetTestSolist(nullptr);
+}
+
+// -----------------------------------------------------------------------------
+// 6. Hardening: Fisher-Yates intra-batch slice permutation, disjoint poisoned
+//    canary redzones (clean alignment gaps and exact neighbor attribution).
+// -----------------------------------------------------------------------------
+TEST(DlsHardeningTest, DisjointCanaryRedzonesCleanAlignmentGapAndAttribution) {
+  android_namespace_t ns;
+  ns.set_name("canary_ns");
+  DlsHardeningConfig cfg;
+  cfg.shuffle_batches = false;
+  cfg.canary_redzones = true;
+  cfg.redzone_size = 32;
+  ns.dls_allocator().set_hardening_config(cfg);
+  ns.dls_allocator().set_rng_seed_for_testing(0xcafe1234deadbeefULL);
+
+  MiniRelocModule m1(&ns, "libcanary_target.so", /*filesz=*/11, /*memsz=*/19, /*align=*/8, 0x5a);
+  MiniRelocModule m2(&ns, "libcanary_neighbor.so", /*filesz=*/16, /*memsz=*/24, /*align=*/16, 0xa5);
+  ASSERT_TRUE(ns.dls_allocator().AllocateBatch({m1.si(), m2.si()}, /*deterministic=*/false));
+  m1.si()->copy_dls_prototype();
+  m2.si()->copy_dls_prototype();
+
+  const auto slabs = ns.dls_allocator().GetSlabSnapshots();
+  const auto allocs = ns.dls_allocator().GetAllocationSnapshots();
+  ASSERT_EQ(1u, slabs.size());
+  ASSERT_EQ(2u, allocs.size());
+
+  // Neighboring redzones are strictly disjoint: m2's pre-redzone starts at or
+  // after m1's post_end so an underflow before m2 never blames m1!
+  EXPECT_EQ(32u, allocs[0].offset - allocs[0].pre_redzone_offset);
+  EXPECT_EQ(32u, allocs[0].post_end - allocs[0].post_redzone_offset);
+  EXPECT_GE(allocs[1].pre_redzone_offset, allocs[0].post_end);
+  EXPECT_EQ(32u, allocs[1].offset - allocs[1].pre_redzone_offset);
+
+  // Every 8-byte word in the pre-redzone carries non-canonical 0xfead top 16 bits,
+  // and dereferencing it as a pointer triggers SIGSEGV.
+  const auto* pre_words =
+      reinterpret_cast<const uint64_t*>(slabs[0].data_base + allocs[0].pre_redzone_offset);
+  for (size_t w = 0; w < 4; ++w) {
+    EXPECT_EQ(0xfeadULL, pre_words[w] >> 48);
+  }
+  EXPECT_EXIT(
+      {
+        volatile uint8_t sink = *reinterpret_cast<const volatile uint8_t*>(pre_words[0]);
+        (void) sink;
+        _exit(0);
+      },
+      ::testing::KilledBySignal(SIGSEGV), "");
+
+  // -1 byte underflow before m2 blames "before \"libcanary_neighbor.so\"", while
+  // m1's own post-redzone remains completely intact!
+  EXPECT_EXIT(
+      {
+        *reinterpret_cast<uint8_t*>(allocs[1].addr - 1) ^= 0xffU;
+        ns.dls_allocator().VerifySoinfoCanaries(m1.si());
+        ns.dls_allocator().VerifySoinfoCanaries(m2.si());
+        _exit(0);
+      },
+      ::testing::KilledBySignal(SIGABRT),
+      "dls canary corrupted before \"libcanary_neighbor.so\" in namespace \"canary_ns\"");
+
+  // +0 byte overflow immediately past unaligned 19-byte m1 blames m1!
+  EXPECT_EXIT(
+      {
+        *reinterpret_cast<uint8_t*>(allocs[0].addr + 19) ^= 0x01U;
+        ns.dls_allocator().VerifyCanaries();
+        _exit(0);
+      },
+      ::testing::KilledBySignal(SIGABRT),
+      "dls canary corrupted after \"libcanary_target.so\" in namespace \"canary_ns\"");
+
+  // Verify alignment gaps remain non-resident!
+  if (page_size() == 4096) {
+    android_namespace_t gap_ns;
+    gap_ns.set_name("gap_ns");
+    gap_ns.dls_allocator().set_hardening_config(cfg);
+    MiniRelocModule g0(&gap_ns, "libbig.so", 8, 12288, 16, 0x11);
+    MiniRelocModule g1(&gap_ns, "libalign64k.so", 8, 16, 65536, 0x22);
+    ASSERT_TRUE(gap_ns.dls_allocator().AllocateBatch({g0.si(), g1.si()}, false));
+    const auto g_slabs = gap_ns.dls_allocator().GetSlabSnapshots();
+    const auto g_allocs = gap_ns.dls_allocator().GetAllocationSnapshots();
+    ASSERT_EQ(2u, g_allocs.size());
+
+    const uintptr_t gap_page_start = page_end(g_slabs[0].data_base + g_allocs[0].post_end);
+    const uintptr_t gap_page_end =
+        page_start(g_slabs[0].data_base + g_allocs[1].pre_redzone_offset);
+    if (gap_page_end > gap_page_start) {
+      const size_t gap_pages = (gap_page_end - gap_page_start) / 4096;
+      std::vector<unsigned char> vec(gap_pages, 1);
+      ASSERT_EQ(0, mincore(reinterpret_cast<void*>(gap_page_start), gap_page_end - gap_page_start,
+                           vec.data()));
+      for (size_t p = 0; p < gap_pages; ++p) {
+        EXPECT_EQ(0u, vec[p] & 1U) << "gap page " << p << " unexpectedly dirtied";
+      }
+    }
+  }
 }

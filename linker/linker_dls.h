@@ -45,11 +45,14 @@
 struct address_space_params;
 struct soinfo;
 
+inline constexpr size_t kDlsDefaultRedzoneSize = 32;
 // Minimum data capacity of a slab that is not carved from a caller reservation.
 inline constexpr size_t kDlsMinSlabReservation = 64 * 1024;
 
 struct DlsHardeningConfig {
   bool shuffle_batches = true;
+  bool canary_redzones = true;
+  size_t redzone_size = kDlsDefaultRedzoneSize;
 };
 
 #if defined(LINKER_DLS_TEST)
@@ -63,6 +66,7 @@ struct DlsSlabSnapshot {
   size_t ref_count = 0;
   bool sealed = false;
   bool mapped_by_caller = false;
+  uint64_t canary_secret = 0;
   std::string vma_name;
 };
 
@@ -72,6 +76,9 @@ struct DlsAllocationSnapshot {
   uintptr_t addr = 0;
   size_t offset = 0;
   size_t size = 0;
+  size_t pre_redzone_offset = 0;
+  size_t post_redzone_offset = 0;
+  size_t post_end = 0;
 };
 #endif  // defined(LINKER_DLS_TEST)
 
@@ -88,6 +95,10 @@ struct DlsAllocationSnapshot {
 //
 // Hardening features (configurable via DlsHardeningConfig):
 //   1. Fisher-Yates intra-batch slice permutation (`shuffle_batches`).
+//   2. Disjoint 32 B non-canonical poisoned canary redzones (`0xfead............`)
+//      immediately before and after every slice (`canary_redzones`, leaving
+//      larger alignment gaps untouched/zero-page clean), verified on dlclose /
+//      Release() and explicit VerifyCanaries() checks.
 //
 // Scope:
 //   - Supported for dynamically linked ELF objects loaded by `linker64`/`linker`.
@@ -124,13 +135,21 @@ class DlsAllocator {
   [[nodiscard]] bool AllocateBatch(const std::vector<soinfo*>& batch, bool deterministic = false,
                                    address_space_params* reserved_space = nullptr);
 
-  // Releases `si`'s slice, unmapping its backing slab when ref_count reaches 0.
+  // Verifies `si`'s redzones and unmaps its backing slab when ref_count
+  // reaches 0.
   void Release(soinfo* si);
 
   // Seals all current slabs so subsequent AllocateBatch() calls allocate a new slab.
   void Seal();
 
   DlsAllocator* next_registered_allocator() const { return next_allocator_; }
+
+  // Verifies all active canary redzones in this allocator; aborts via
+  // async_safe_fatal() if any byte has been modified.
+  void VerifyCanaries() const;
+  // Verifies the redzones of `si`'s slice, and returns whether `si` has a slice
+  // in this allocator.
+  bool VerifySoinfoCanaries(const soinfo* si) const;
 
   size_t slab_count() const { return slabs_.size(); }
   size_t active_allocation_count() const { return allocations_.size(); }
@@ -142,6 +161,8 @@ class DlsAllocator {
 #endif
 
   static std::string FormatVmaName(const std::string& ns_name);
+  static uint64_t CanaryWordAt(uint64_t secret, size_t word_offset);
+  static uint8_t CanaryByteAt(uint64_t secret, size_t byte_offset);
 
  private:
   struct Slab {
@@ -154,6 +175,7 @@ class DlsAllocator {
     size_t ref_count = 0;
     bool sealed = false;
     bool mapped_by_caller = false;
+    uint64_t canary_secret = 0;
     std::string vma_name;
   };
 
@@ -161,15 +183,25 @@ class DlsAllocator {
     soinfo* si = nullptr;
     size_t slice_offset = 0;
     size_t memsz = 0;
+    size_t pre_redzone_offset = 0;
+    size_t post_redzone_offset = 0;
+    size_t post_end = 0;
   };
 
   struct Allocation {
     Slab* slab = nullptr;
     size_t offset = 0;
     size_t size = 0;
+    size_t pre_redzone_offset = 0;
+    size_t post_redzone_offset = 0;
+    size_t post_end = 0;
+    bool has_redzones = false;
   };
 
+  size_t EffectiveRedzoneSize() const;
+
   uint32_t DrawUniform(uint32_t upper_bound);
+  uint64_t DrawRandom64();
 
   bool ComputeSlicePlacement(uintptr_t data_start, size_t start_cursor,
                              const std::vector<soinfo*>& ordered_pending,
@@ -178,17 +210,23 @@ class DlsAllocator {
   Slab* CreateSlab(const std::vector<soinfo*>& ordered_pending,
                    address_space_params* reserved_space);
   void CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& slices, size_t end_cursor);
+  void WriteCanaryRange(Slab* slab, size_t begin_offset, size_t end_offset) const;
+  void CheckSliceCanaries(const Slab* slab, const char* mod_name, size_t pre_redzone_offset,
+                          size_t slice_offset, size_t slice_size, size_t post_redzone_offset,
+                          size_t post_end) const;
+  void VerifyAllocationCanaries(const soinfo* si, const Allocation& alloc) const;
   void ReleaseSlabMapping(Slab* slab);
   void TrimSlabTail(Slab* slab, size_t gran);
   void UnmapSlab(Slab* slab);
 
   std::string ns_name_;
+  char ns_name_buf_[64] = "default";
   DlsHardeningConfig config_;
 #if defined(LINKER_DLS_TEST)
   size_t page_size_override_ = 0;
   bool use_seeded_rng_ = false;
-  uint64_t rng_state_ = 0;
 #endif
+  uint64_t rng_state_ = 0;
   DlsAllocator* prev_allocator_ = nullptr;
   DlsAllocator* next_allocator_ = nullptr;
   std::vector<std::unique_ptr<Slab>> slabs_;
@@ -212,6 +250,10 @@ inline uintptr_t untag_dls_address(uintptr_t addr) {
 [[nodiscard]] bool allocate_dls_batch(const std::vector<soinfo*>& soinfos,
                                       bool deterministic = false,
                                       address_space_params* reserved_space = nullptr);
+
+// Verifies any redzone canaries associated with `si` (invoked on dlclose before
+// running destructors and during Release()).
+void verify_soinfo_dls_canaries(const soinfo* si);
 
 // Releases any PT_DLS slice owned by `si` during unload / teardown.
 void release_soinfo_dls(soinfo* si);

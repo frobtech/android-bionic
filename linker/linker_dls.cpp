@@ -63,10 +63,29 @@ namespace {
 // Linux kernel ANON_VMA_NAME_MAX_LEN is 80 bytes including NUL.
 constexpr size_t kMaxAnonVmaNameLen = 79;
 
+// Non-canonical top-16-bit prefix 0xfead:
+// - On x86-64 (LA48 and LA57), bits [63:48] = 0xfead is non-canonical (#GP(0)).
+// - On Arm64 with TBI enabled, top byte [63:56] = 0xfe is ignored by MMU address
+//   translation, while bits [55:48] = 0xad (!= 0x00 and != 0xff) exceed the
+//   48-bit/52-bit user virtual address range and trigger a synchronous
+//   Translation Fault on dereference.
+constexpr uint64_t kNonCanonicalCanaryPrefix = 0xfead000000000000ULL;
+constexpr uint64_t kCanaryPayloadMask = 0x0000ffffffffffffULL;
+
 // Intrusive doubly-linked list of live per-namespace DlsAllocator
 // instances (mutated under g_dl_mutex and walked by release_soinfo_dls() and
 // seal_all_dls_arenas()).
 constinit DlsAllocator* g_allocator_list_head = nullptr;
+
+void CopySafeCString(char* dst, size_t dst_cap, const char* src, const char* fallback) {
+  if (dst_cap == 0) {
+    return;
+  }
+  const char* chosen = (src != nullptr && src[0] != '\0') ? src : fallback;
+  const size_t len = strnlen(chosen, dst_cap - 1);
+  memcpy(dst, chosen, len);
+  dst[len] = '\0';
+}
 
 bool IsValidVmaNameChar(char c) {
   const unsigned char uc = static_cast<unsigned char>(c);
@@ -76,14 +95,12 @@ bool IsValidVmaNameChar(char c) {
   return c != '\\' && c != '`' && c != '$' && c != '[' && c != ']';
 }
 
-#if defined(LINKER_DLS_TEST)
 uint64_t SplitMix64(uint64_t* state) {
   uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
   z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
   return z ^ (z >> 31);
 }
-#endif
 
 // Maps an aligned size `alloc_size` whose starting address is guaranteed to be
 // aligned to `alignment` (a power-of-two multiple of OS page_size()).
@@ -134,6 +151,19 @@ std::string DlsAllocator::FormatVmaName(const std::string& ns_name) {
   return result;
 }
 
+uint64_t DlsAllocator::CanaryWordAt(uint64_t secret, size_t word_offset) {
+  uint64_t state =
+      secret ^ (static_cast<uint64_t>(word_offset & ~size_t{7}) * 0x517cc1b727220a95ULL);
+  const uint64_t mixed = SplitMix64(&state);
+  return (mixed & kCanaryPayloadMask) | kNonCanonicalCanaryPrefix;
+}
+
+uint8_t DlsAllocator::CanaryByteAt(uint64_t secret, size_t byte_offset) {
+  const uint64_t word = CanaryWordAt(secret, byte_offset & ~size_t{7});
+  const unsigned shift = static_cast<unsigned>((byte_offset & 7U) * 8U);
+  return static_cast<uint8_t>((word >> shift) & 0xffU);
+}
+
 DlsAllocator::DlsAllocator(const char* ns_name) {
   set_namespace_name(ns_name);
   prev_allocator_ = nullptr;
@@ -167,9 +197,12 @@ DlsAllocator::~DlsAllocator() {
 
 void DlsAllocator::set_namespace_name(const char* ns_name) {
   ns_name_ = (ns_name != nullptr && ns_name[0] != '\0') ? ns_name : "default";
+  CopySafeCString(ns_name_buf_, sizeof(ns_name_buf_), ns_name, "default");
 }
 
 void DlsAllocator::set_hardening_config(const DlsHardeningConfig& config) {
+  CHECK(!config.canary_redzones ||
+        (config.redzone_size > 0 && config.redzone_size % 8 == 0 && config.redzone_size <= 240));
   config_ = config;
 }
 
@@ -199,6 +232,13 @@ void DlsAllocator::clear_rng_seed_for_testing() {
 }
 #endif
 
+size_t DlsAllocator::EffectiveRedzoneSize() const {
+  if (!config_.canary_redzones || config_.redzone_size == 0) {
+    return 0;
+  }
+  return config_.redzone_size;
+}
+
 uint32_t DlsAllocator::DrawUniform(uint32_t upper_bound) {
   if (upper_bound <= 1) {
     return 0;
@@ -218,6 +258,22 @@ uint32_t DlsAllocator::DrawUniform(uint32_t upper_bound) {
   return __libc_arc4random_uniform_or_zero(upper_bound);
 }
 
+uint64_t DlsAllocator::DrawRandom64() {
+#if defined(LINKER_DLS_TEST)
+  if (use_seeded_rng_) {
+    return SplitMix64(&rng_state_);
+  }
+#endif
+  uint64_t val = 0;
+  if (__libc_arc4random_ready()) {
+    arc4random_buf(&val, sizeof(val));
+  } else {
+    rng_state_ ^= reinterpret_cast<uintptr_t>(this) + 0x9e3779b97f4a7c15ULL;
+    val = SplitMix64(&rng_state_);
+  }
+  return val;
+}
+
 bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_cursor,
                                          const std::vector<soinfo*>& ordered_pending,
                                          std::vector<PlannedSlice>* out_slices,
@@ -225,12 +281,20 @@ bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_curs
   out_slices->clear();
   out_slices->reserve(ordered_pending.size());
 
+  const size_t redzone = EffectiveRedzoneSize();
   size_t cur = start_cursor;
 
   for (soinfo* si : ordered_pending) {
     const ElfW(Phdr)* phdr = si->pt_dls();
     const size_t align = std::max<size_t>(static_cast<size_t>(phdr->p_align), 1);
     const size_t memsz = si->dls_size();
+
+    // Reserve a dedicated leading `redzone` past the previous slice's `post_end`
+    // so adjacent slices never share a single redzone (preventing misattributed
+    // underflow vs overflow diagnostics on Release()).
+    if (__builtin_add_overflow(cur, redzone, &cur)) {
+      return false;
+    }
 
     uintptr_t unaligned_addr = 0;
     if (__builtin_add_overflow(data_start, cur, &unaligned_addr)) {
@@ -243,8 +307,12 @@ bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_curs
     aligned_addr &= ~static_cast<uintptr_t>(align - 1);
 
     const size_t slice_offset = aligned_addr - data_start;
-    size_t slice_end = 0;
-    if (__builtin_add_overflow(slice_offset, memsz, &slice_end)) {
+    size_t post_redzone_offset = 0;
+    if (__builtin_add_overflow(slice_offset, memsz, &post_redzone_offset)) {
+      return false;
+    }
+    size_t post_end = 0;
+    if (__builtin_add_overflow(post_redzone_offset, redzone, &post_end)) {
       return false;
     }
 
@@ -252,8 +320,11 @@ bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_curs
         .si = si,
         .slice_offset = slice_offset,
         .memsz = memsz,
+        .pre_redzone_offset = slice_offset - redzone,
+        .post_redzone_offset = post_redzone_offset,
+        .post_end = post_end,
     });
-    cur = slice_end;
+    cur = post_end;
   }
 
   *out_end_cursor = cur;
@@ -383,6 +454,7 @@ DlsAllocator::Slab* DlsAllocator::CreateSlab(const std::vector<soinfo*>& ordered
   slab->data_capacity = data_capacity;
   slab->guard_size = gran;
   slab->mapped_by_caller = mapped_by_caller;
+  slab->canary_secret = DrawRandom64() ^ reinterpret_cast<uintptr_t>(data_base);
   slab->vma_name = FormatVmaName(ns_name_);
 
   if (prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, data_base, data_capacity, slab->vma_name.c_str()) !=
@@ -397,12 +469,31 @@ DlsAllocator::Slab* DlsAllocator::CreateSlab(const std::vector<soinfo*>& ordered
   return raw;
 }
 
+void DlsAllocator::WriteCanaryRange(Slab* slab, size_t begin_offset, size_t end_offset) const {
+  if (begin_offset >= end_offset) {
+    return;
+  }
+  CHECK(end_offset <= slab->data_capacity);
+  for (size_t off = begin_offset; off < end_offset; ++off) {
+    slab->data_base[off] = CanaryByteAt(slab->canary_secret, off);
+  }
+}
+
 void DlsAllocator::CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& slices,
                                   size_t end_cursor) {
   const uintptr_t data_start = reinterpret_cast<uintptr_t>(slab->data_base);
+  const bool canary_enabled = EffectiveRedzoneSize() > 0;
 
   for (const PlannedSlice& slice : slices) {
-    CHECK(slice.slice_offset + slice.memsz <= slab->data_capacity);
+    CHECK(slice.post_end <= slab->data_capacity);
+
+    if (canary_enabled) {
+      // Poison ONLY the immediate [pre_redzone_offset, slice_offset) and
+      // [post_redzone_offset, post_end) redzones so large alignment gaps remain
+      // untouched / zero-page clean.
+      WriteCanaryRange(slab, slice.pre_redzone_offset, slice.slice_offset);
+      WriteCanaryRange(slab, slice.post_redzone_offset, slice.post_end);
+    }
 
     const ElfW(Addr) bias = static_cast<ElfW(Addr)>(data_start + slice.slice_offset);
 
@@ -412,6 +503,10 @@ void DlsAllocator::CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& s
         .slab = slab,
         .offset = slice.slice_offset,
         .size = slice.memsz,
+        .pre_redzone_offset = slice.pre_redzone_offset,
+        .post_redzone_offset = slice.post_redzone_offset,
+        .post_end = slice.post_end,
+        .has_redzones = canary_enabled,
     };
   }
 
@@ -471,6 +566,83 @@ bool DlsAllocator::AllocateBatch(const std::vector<soinfo*>& batch, bool determi
   return true;
 }
 
+void DlsAllocator::CheckSliceCanaries(const Slab* slab, const char* mod_name,
+                                      size_t pre_redzone_offset, size_t slice_offset,
+                                      size_t slice_size, size_t post_redzone_offset,
+                                      size_t post_end) const {
+  if (slab == nullptr || slab->mapping_base == nullptr || slab->data_base == nullptr) {
+    return;
+  }
+  char safe_mod_buf[128];
+  CopySafeCString(safe_mod_buf, sizeof(safe_mod_buf), mod_name, "<unknown>");
+
+  for (size_t off = pre_redzone_offset; off < slice_offset; ++off) {
+    const uint8_t expected = CanaryByteAt(slab->canary_secret, off);
+    const uint8_t actual = slab->data_base[off];
+    if (actual != expected) {
+      const size_t underflow_dist = slice_offset - off;
+      async_safe_fatal(
+          "dls canary corrupted before \"%s\" in namespace \"%s\" "
+          "(underflow -%zu bytes at %p: expected 0x%02x, got 0x%02x)",
+          safe_mod_buf, ns_name_buf_, underflow_dist,
+          static_cast<const void*>(slab->data_base + off), expected, actual);
+    }
+  }
+
+  for (size_t off = post_redzone_offset; off < post_end; ++off) {
+    const uint8_t expected = CanaryByteAt(slab->canary_secret, off);
+    const uint8_t actual = slab->data_base[off];
+    if (actual != expected) {
+      const size_t overflow_dist = off - post_redzone_offset;
+      async_safe_fatal(
+          "dls canary corrupted after \"%s\" in namespace \"%s\" "
+          "(overflow +%zu bytes past %zu-byte segment at %p: expected 0x%02x, got 0x%02x)",
+          safe_mod_buf, ns_name_buf_, overflow_dist, slice_size,
+          static_cast<const void*>(slab->data_base + off), expected, actual);
+    }
+  }
+}
+
+void DlsAllocator::VerifyAllocationCanaries(const soinfo* si, const Allocation& alloc) const {
+  if (!alloc.has_redzones) {
+    return;
+  }
+  const char* mod_name =
+      (si != nullptr && si->get_realpath() != nullptr) ? si->get_realpath() : "<unknown>";
+  CheckSliceCanaries(alloc.slab, mod_name, alloc.pre_redzone_offset, alloc.offset, alloc.size,
+                     alloc.post_redzone_offset, alloc.post_end);
+}
+
+void DlsAllocator::VerifyCanaries() const {
+  std::vector<std::pair<const soinfo*, Allocation>> ordered;
+  ordered.reserve(allocations_.size());
+  for (const auto& [si, alloc] : allocations_) {
+    ordered.emplace_back(si, alloc);
+  }
+  std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+    if (a.second.slab != b.second.slab) {
+      return reinterpret_cast<uintptr_t>(a.second.slab) <
+             reinterpret_cast<uintptr_t>(b.second.slab);
+    }
+    return a.second.offset < b.second.offset;
+  });
+  for (const auto& [si, alloc] : ordered) {
+    VerifyAllocationCanaries(si, alloc);
+  }
+}
+
+bool DlsAllocator::VerifySoinfoCanaries(const soinfo* si) const {
+  if (si == nullptr) {
+    return false;
+  }
+  auto it = allocations_.find(const_cast<soinfo*>(si));
+  if (it == allocations_.end()) {
+    return false;
+  }
+  VerifyAllocationCanaries(si, it->second);
+  return true;
+}
+
 void DlsAllocator::ReleaseSlabMapping(Slab* slab) {
   if (slab == nullptr || slab->mapping_base == nullptr || slab->mapping_size == 0) {
     return;
@@ -506,7 +678,10 @@ void DlsAllocator::Release(soinfo* si) {
     return;
   }
 
-  Slab* slab = it->second.slab;
+  const Allocation alloc = it->second;
+  VerifyAllocationCanaries(si, alloc);
+
+  Slab* slab = alloc.slab;
   CHECK(slab != nullptr && slab->ref_count > 0);
   allocations_.erase(it);
   si->set_dls_bias(0);
@@ -563,6 +738,7 @@ std::vector<DlsSlabSnapshot> DlsAllocator::GetSlabSnapshots() const {
         .ref_count = slab->ref_count,
         .sealed = slab->sealed,
         .mapped_by_caller = slab->mapped_by_caller,
+        .canary_secret = slab->canary_secret,
         .vma_name = slab->vma_name,
     });
   }
@@ -586,6 +762,9 @@ std::vector<DlsAllocationSnapshot> DlsAllocator::GetAllocationSnapshots() const 
         .addr = base + alloc.offset,
         .offset = alloc.offset,
         .size = alloc.size,
+        .pre_redzone_offset = alloc.pre_redzone_offset,
+        .post_redzone_offset = alloc.post_redzone_offset,
+        .post_end = alloc.post_end,
     });
   }
 
@@ -633,6 +812,22 @@ bool allocate_dls_batch(const std::vector<soinfo*>& soinfos, bool deterministic,
   }
 
   return true;
+}
+
+void verify_soinfo_dls_canaries(const soinfo* si) {
+  if (si == nullptr || si->dls_bias() == 0) {
+    return;
+  }
+  const android_namespace_t* ns = const_cast<soinfo*>(si)->get_primary_namespace();
+  if (ns != nullptr && ns->dls_allocator().VerifySoinfoCanaries(si)) {
+    return;
+  }
+  for (const DlsAllocator* alloc = g_allocator_list_head; alloc != nullptr;
+       alloc = alloc->next_registered_allocator()) {
+    if (alloc->VerifySoinfoCanaries(si)) {
+      return;
+    }
+  }
 }
 
 void release_soinfo_dls(soinfo* si) {
