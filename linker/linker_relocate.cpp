@@ -325,6 +325,47 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
       // Do nothing.
     } else {
       if (!lookup_symbol<IsGeneral>(relocator, r_sym, sym_name, &found_in, &sym)) return false;
+      if (sym != nullptr && ELF_ST_TYPE(sym->st_info) == STT_GNU_IFUNC &&
+          relocator.si->should_defer_ifunc_resolver(found_in)) {
+        // Resolving this symbol runs found_in's ifunc resolver, which must not happen
+        // before found_in's non-ifunc relocations have been applied. Record what
+        // the relocation stores, for soinfo::finalize_deferred_ifunc_relocs().
+        ElfW(Addr) addend = 0;
+        size_t width = sizeof(ElfW(Addr));
+        bool pc_relative = false;
+        bool apply_memtag = false;
+        if (r_type == R_GENERIC_JUMP_SLOT) {
+          addend = get_addend_norel();
+        } else if (r_type == R_GENERIC_GLOB_DAT) {
+          addend = get_addend_norel();
+          apply_memtag = true;
+        } else if (r_type == R_GENERIC_ABSOLUTE) {
+          addend = get_addend_rel();
+          apply_memtag = true;
+#if defined(__x86_64__)
+        } else if (r_type == R_X86_64_32) {
+          addend = reloc.r_addend;
+          width = sizeof(Elf32_Addr);
+        } else if (r_type == R_X86_64_PC32) {
+          addend = reloc.r_addend;
+          width = sizeof(Elf32_Addr);
+          pc_relative = true;
+#elif defined(__i386__)
+        } else if (r_type == R_386_PC32) {
+          addend = get_addend_rel();
+          pc_relative = true;
+#endif
+        } else {
+          DL_ERR("unsupported relocation type %d in \"%s\" for ifunc \"%s\" in \"%s\"", r_type,
+                 relocator.si->get_realpath(), sym_name, found_in->get_realpath());
+          return false;
+        }
+        count_relocation_if<IsGeneral>(pc_relative ? kRelocRelative : kRelocAbsolute);
+        LD_DEBUG(reloc && IsGeneral, "RELO IFUNC (deferred) %16p %s", rel_target, sym_name);
+        relocator.si->add_deferred_ifunc_reloc(rel_target, found_in, sym, 0, addend, width,
+                                               pc_relative, apply_memtag);
+        return true;
+      }
       if (sym != nullptr) {
         const bool should_protect_segments = handle_text_protection && found_in == relocator.si &&
                                              ELF_ST_TYPE(sym->st_info) == STT_GNU_IFUNC;
@@ -439,6 +480,12 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
         const ElfW(Addr) ifunc_addr = relocator.si->load_bias + get_addend_rel();
         LD_DEBUG(reloc && IsGeneral, "RELO IRELATIVE %16p <- %16p",
                  rel_target, reinterpret_cast<void*>(ifunc_addr));
+        if (relocator.si->should_defer_ifunc_resolver(relocator.si)) {
+          // Run the resolver only after the rest of this module's relocations.
+          relocator.si->add_deferred_ifunc_reloc(rel_target, nullptr, nullptr, ifunc_addr, 0,
+                                                 sizeof(ElfW(Addr)), false, false);
+          break;
+        }
         if (handle_text_protection && !protect_segments()) {
           DL_ERR("can't protect segments for \"%s\": %m", relocator.si->get_realpath());
           return false;
@@ -489,7 +536,8 @@ static bool process_relocation_impl(Relocator& relocator, const rel_t& reloc) {
             return false;
           }
           const size_t copy_size = std::min(dst_size, src_size);
-          if (def_si->is_linked() || def_si->has_completed_link_image()) {
+          if (def_si->is_linked() ||
+              (def_si->has_completed_link_image() && !def_si->has_deferred_ifunc_relocs())) {
             const ElfW(Addr) resolved_src = def_si->resolve_symbol_address(def_sym);
 #if defined(__aarch64__)
             const void* src_ptr = reinterpret_cast<const void*>(resolved_src);

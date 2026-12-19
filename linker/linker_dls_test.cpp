@@ -58,6 +58,7 @@
 #include "linker_main.h"
 #include "linker_namespaces.h"
 #include "linker_phdr.h"
+#include "linker_relocs.h"
 #include "linker_soinfo.h"
 #include "platform/bionic/page.h"
 
@@ -1482,6 +1483,435 @@ TEST(DlsLinkerIntegrationTest, StraddleBoundaryRejectionAndReservedAddressDeterm
     EXPECT_TRUE(ProcMapsContainsVma(reinterpret_cast<uintptr_t>(res_vma) + gran, "", "---p"));
   }
   munmap(res_vma, res_bytes);
+}
+
+// -----------------------------------------------------------------------------
+// Ifunc resolver ordering. A resolver that reads a hidden DLS variable of its
+// own module reaches it through a GOT slot holding a DLS-relative relocation,
+// so the linker must apply the module's non-ifunc relocations before it runs
+// the resolver. Each case below places the slot's relocation and the relocation
+// that runs the resolver in a different table or order.
+// -----------------------------------------------------------------------------
+namespace {
+
+constexpr uint64_t kIfuncDlsValue = 0x1f2e3d4c5b6a7988ULL;
+constexpr uint64_t kIfuncSlotNotRelocated = 0xbadbadbadbadbadbULL;
+
+// How the GOT slot for the hidden DLS variable is relocated.
+enum class IfuncSlot { kDlsRelr, kRela, kAndroidRela };
+// Which relocation runs the resolver.
+enum class IfuncTrigger {
+  kIrelative,         // R_*_IRELATIVE in the resolver's module.
+  kOwnSymbol,         // A relocation in the resolver's module naming its ifunc symbol.
+  kOtherModuleFirst,  // The same from another module that is relocated first.
+};
+enum class IfuncTable { kRela, kAndroidRela, kJmprel };
+
+struct IfuncCase {
+  const char* name;
+  IfuncSlot slot;
+  IfuncTrigger trigger;
+  IfuncTable trigger_table;  // Unused for kOtherModuleFirst.
+  // Within one table: the resolver-running relocation precedes the slot's.
+  bool trigger_first;
+  // The result when relocations are simply applied in table order
+  // (DT_DLS_RELR, DT_ANDROID_RELA, DT_RELA, DT_JMPREL).
+  bool ok_in_table_order;
+};
+
+struct alignas(4096) IfuncProviderImage {
+  // Page 0: read-only headers, dynamic, symbols, relocations, PT_DLS prototype.
+  ElfW(Phdr) phdrs[5] = {};
+  ElfW(Dyn) dyns[20] = {};
+  uint32_t sysv_hash[6] = {1, 2, 1, 0, 0, 0};  // Last word keeps symtab 8-aligned.
+  char strtab[32] = "\0libifunc_prov.so\0ifunc_sym";
+  ElfW(Sym) symtab[2] = {};
+  ElfW(Rela) rela[2] = {};
+  ElfW(Rela) jmprel[1] = {};
+  ElfW(Relr) dls_relr[1] = {};
+  uint8_t android_rela[64] = {};
+  uint64_t proto[2] = {kIfuncDlsValue, 0};
+  uint8_t pad_page0[4096 - (sizeof(phdrs) + sizeof(dyns) + sizeof(sysv_hash) + sizeof(strtab) +
+                            sizeof(symtab) + sizeof(rela) + sizeof(jmprel) + sizeof(dls_relr) +
+                            sizeof(android_rela) + sizeof(proto))] = {};
+  // Page 1: PT_GNU_RELRO GOT.
+  uint64_t got_dls = 0;    // Address of the hidden DLS variable (DLS-relative, addend 0).
+  uint64_t got_ifunc = 0;  // Target of the relocation that runs the resolver.
+  uint8_t pad_page1[4096 - 2 * sizeof(uint64_t)] = {};
+};
+static_assert(sizeof(IfuncProviderImage) == 8192);
+
+struct alignas(4096) IfuncUserImage {
+  // Page 0: read-only headers, dynamic, symbols, relocations.
+  ElfW(Phdr) phdrs[4] = {};
+  ElfW(Dyn) dyns[12] = {};
+  uint32_t sysv_hash[6] = {1, 2, 0, 0, 0, 0};  // Last word keeps symtab 8-aligned.
+  char strtab[32] = "\0libifunc_user.so\0ifunc_sym";
+  ElfW(Sym) symtab[2] = {};
+  ElfW(Rela) rela[1] = {};
+  uint8_t pad_page0[4096 - (sizeof(phdrs) + sizeof(dyns) + sizeof(sysv_hash) + sizeof(strtab) +
+                            sizeof(symtab) + sizeof(rela))] = {};
+  // Page 1: PT_GNU_RELRO GOT.
+  uint64_t got_ifunc_sym = 0;
+  uint8_t pad_page1[4096 - sizeof(uint64_t)] = {};
+};
+static_assert(sizeof(IfuncUserImage) == 8192);
+
+const IfuncProviderImage* g_ifunc_provider_image = nullptr;
+std::vector<uint64_t> g_ifunc_resolver_reads;
+
+extern "C" uint64_t DlsTestIfuncImpl() {
+  return 42;
+}
+
+// Reads the provider's hidden DLS variable the way compiled code does: through
+// the provider's GOT slot.
+extern "C" ElfW(Addr) DlsTestIfuncResolver() {
+  const uint64_t slot = g_ifunc_provider_image->got_dls;
+  // A slot that still holds its link-time value cannot be dereferenced.
+  g_ifunc_resolver_reads.push_back(
+      slot < 4096 ? kIfuncSlotNotRelocated
+                  : *reinterpret_cast<const uint64_t*>(untag_dls_address(slot)));
+  return reinterpret_cast<ElfW(Addr)>(&DlsTestIfuncImpl);
+}
+
+void AppendSleb128(std::vector<uint8_t>* out, int64_t value) {
+  for (;;) {
+    const uint8_t byte = static_cast<uint8_t>(value & 0x7f);
+    value >>= 7;
+    if ((value == 0 && (byte & 0x40) == 0) || (value == -1 && (byte & 0x40) != 0)) {
+      out->push_back(byte);
+      return;
+    }
+    out->push_back(byte | 0x80);
+  }
+}
+
+// Encodes DT_ANDROID_RELA contents ("APS2"), one relocation per group.
+std::vector<uint8_t> EncodeAndroidRela(const std::vector<ElfW(Rela)>& relocs) {
+  std::vector<uint8_t> out = {'A', 'P', 'S', '2'};
+  AppendSleb128(&out, static_cast<int64_t>(relocs.size()));
+  AppendSleb128(&out, 0);  // Initial r_offset.
+  int64_t offset = 0;
+  int64_t addend = 0;
+  for (const ElfW(Rela)& r : relocs) {
+    AppendSleb128(&out, 1);  // Group size.
+    AppendSleb128(&out, 8);  // RELOCATION_GROUP_HAS_ADDEND_FLAG.
+    AppendSleb128(&out, static_cast<int64_t>(r.r_offset) - offset);
+    AppendSleb128(&out, static_cast<int64_t>(r.r_info));
+    AppendSleb128(&out, static_cast<int64_t>(r.r_addend) - addend);
+    offset = static_cast<int64_t>(r.r_offset);
+    addend = static_cast<int64_t>(r.r_addend);
+  }
+  return out;
+}
+
+// Loads the provider (and for kOtherModuleFirst, a user module before it) the
+// way find_libraries() does and reports whether the resolver ran exactly once,
+// read the initialized DLS variable, and had its result stored.
+void RunIfuncCase(const IfuncCase& c, bool deferral, bool* out_ok) {
+  *out_ok = false;
+  auto* prov = static_cast<IfuncProviderImage*>(mmap(nullptr, sizeof(IfuncProviderImage),
+                                                     PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  auto* user = static_cast<IfuncUserImage*>(mmap(
+      nullptr, sizeof(IfuncUserImage), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(MAP_FAILED, prov);
+  ASSERT_NE(MAP_FAILED, user);
+  new (prov) IfuncProviderImage();
+  new (user) IfuncUserImage();
+  const ElfW(Addr) prov_base = reinterpret_cast<ElfW(Addr)>(prov);
+  const ElfW(Addr) user_base = reinterpret_cast<ElfW(Addr)>(user);
+  const ElfW(Addr) resolver = reinterpret_cast<ElfW(Addr)>(&DlsTestIfuncResolver);
+  const ElfW(Addr) impl = reinterpret_cast<ElfW(Addr)>(&DlsTestIfuncImpl);
+  const bool other_module = c.trigger == IfuncTrigger::kOtherModuleFirst;
+
+  prov->symtab[1] = {
+      .st_name = 18,  // "ifunc_sym"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_GNU_IFUNC),
+      .st_other = STV_DEFAULT,
+      .st_shndx = 1,
+      .st_value = resolver - prov_base,
+      .st_size = 0,
+  };
+  const ElfW(Addr) proto_vaddr = reinterpret_cast<ElfW(Addr)>(prov->proto) - prov_base;
+  const ElfW(Addr) got_dls_vaddr = reinterpret_cast<ElfW(Addr)>(&prov->got_dls) - prov_base;
+  const ElfW(Addr) got_ifunc_vaddr = reinterpret_cast<ElfW(Addr)>(&prov->got_ifunc) - prov_base;
+
+  std::vector<ElfW(Rela)> rela;
+  std::vector<ElfW(Rela)> android_rela;
+  std::vector<ElfW(Rela)> jmprel;
+  auto table = [&](IfuncTable t) -> std::vector<ElfW(Rela)>& {
+    return t == IfuncTable::kRela ? rela : t == IfuncTable::kAndroidRela ? android_rela : jmprel;
+  };
+  ElfW(Rela) trigger = {};
+  if (c.trigger == IfuncTrigger::kIrelative) {
+    trigger = {
+        .r_offset = got_ifunc_vaddr,
+        .r_info = MakeRInfo64(0, R_GENERIC_IRELATIVE),
+        .r_addend = static_cast<ElfW(Sxword)>(resolver - prov_base),
+    };
+  } else if (c.trigger == IfuncTrigger::kOwnSymbol) {
+    trigger = {
+        .r_offset = got_ifunc_vaddr,
+        .r_info = MakeRInfo64(
+            1, c.trigger_table == IfuncTable::kJmprel ? R_GENERIC_JUMP_SLOT : kGlobDatType),
+        .r_addend = 0,
+    };
+  }
+  if (!other_module && c.trigger_first) {
+    table(c.trigger_table).push_back(trigger);
+  }
+  if (c.slot == IfuncSlot::kDlsRelr) {
+    prov->dls_relr[0] = got_dls_vaddr;
+  } else {
+    table(c.slot == IfuncSlot::kRela ? IfuncTable::kRela : IfuncTable::kAndroidRela)
+        .push_back({
+            .r_offset = got_dls_vaddr,
+            .r_info = MakeRInfo64(0, kDlsRelativeType),
+            .r_addend = 0,
+        });
+  }
+  if (!other_module && !c.trigger_first) {
+    table(c.trigger_table).push_back(trigger);
+  }
+  ASSERT_LE(rela.size(), sizeof(prov->rela) / sizeof(prov->rela[0]));
+  ASSERT_LE(jmprel.size(), sizeof(prov->jmprel) / sizeof(prov->jmprel[0]));
+  std::copy(rela.begin(), rela.end(), prov->rela);
+  std::copy(jmprel.begin(), jmprel.end(), prov->jmprel);
+  const std::vector<uint8_t> packed = EncodeAndroidRela(android_rela);
+  ASSERT_LE(packed.size(), sizeof(prov->android_rela));
+  std::copy(packed.begin(), packed.end(), prov->android_rela);
+
+  prov->phdrs[0] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R,
+      .p_vaddr = 0,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 4096,
+  };
+  prov->phdrs[1] = {
+      .p_type = PT_LOAD,
+      .p_flags = PF_R | PF_W,
+      .p_offset = 4096,
+      .p_vaddr = 4096,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 4096,
+  };
+  prov->phdrs[2] = {
+      .p_type = PT_DYNAMIC,
+      .p_flags = PF_R,
+      .p_vaddr = reinterpret_cast<ElfW(Addr)>(prov->dyns) - prov_base,
+      .p_filesz = sizeof(prov->dyns),
+      .p_memsz = sizeof(prov->dyns),
+      .p_align = alignof(ElfW(Dyn)),
+  };
+  prov->phdrs[3] = {
+      .p_type = PT_DLS,
+      .p_flags = PF_R,
+      .p_vaddr = proto_vaddr,
+      .p_filesz = sizeof(prov->proto),
+      .p_memsz = 64,
+      .p_align = 16,
+  };
+  prov->phdrs[4] = {
+      .p_type = PT_GNU_RELRO,
+      .p_flags = PF_R,
+      .p_offset = 4096,
+      .p_vaddr = 4096,
+      .p_filesz = 4096,
+      .p_memsz = 4096,
+      .p_align = 1,
+  };
+  size_t pd = 0;
+  prov->dyns[pd++] = {DT_HASH, {reinterpret_cast<ElfW(Addr)>(prov->sysv_hash) - prov_base}};
+  prov->dyns[pd++] = {DT_STRTAB, {reinterpret_cast<ElfW(Addr)>(prov->strtab) - prov_base}};
+  prov->dyns[pd++] = {DT_STRSZ, {sizeof(prov->strtab)}};
+  prov->dyns[pd++] = {DT_SYMTAB, {reinterpret_cast<ElfW(Addr)>(prov->symtab) - prov_base}};
+  prov->dyns[pd++] = {DT_SYMENT, {sizeof(ElfW(Sym))}};
+  prov->dyns[pd++] = {DT_SONAME, {1}};
+  if (c.slot == IfuncSlot::kDlsRelr) {
+    prov->dyns[pd++] = {DT_DLS_RELR, {reinterpret_cast<ElfW(Addr)>(prov->dls_relr) - prov_base}};
+    prov->dyns[pd++] = {DT_DLS_RELRSZ, {sizeof(prov->dls_relr)}};
+  }
+  if (!rela.empty()) {
+    prov->dyns[pd++] = {DT_RELA, {reinterpret_cast<ElfW(Addr)>(prov->rela) - prov_base}};
+    prov->dyns[pd++] = {DT_RELASZ, {rela.size() * sizeof(ElfW(Rela))}};
+    prov->dyns[pd++] = {DT_RELAENT, {sizeof(ElfW(Rela))}};
+  }
+  if (!android_rela.empty()) {
+    prov->dyns[pd++] = {DT_ANDROID_RELA,
+                        {reinterpret_cast<ElfW(Addr)>(prov->android_rela) - prov_base}};
+    prov->dyns[pd++] = {DT_ANDROID_RELASZ, {packed.size()}};
+  }
+  if (!jmprel.empty()) {
+    prov->dyns[pd++] = {DT_JMPREL, {reinterpret_cast<ElfW(Addr)>(prov->jmprel) - prov_base}};
+    prov->dyns[pd++] = {DT_PLTRELSZ, {jmprel.size() * sizeof(ElfW(Rela))}};
+    prov->dyns[pd++] = {DT_PLTREL, {DT_RELA}};
+  }
+  prov->dyns[pd++] = {DT_NULL, {0}};
+  ASSERT_EQ(0, mprotect(prov, 4096, PROT_READ));
+
+  // User: GLOB_DAT naming the provider's ifunc symbol.
+  user->symtab[1] = {
+      .st_name = 18,  // "ifunc_sym"
+      .st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC),
+      .st_other = STV_DEFAULT,
+      .st_shndx = SHN_UNDEF,
+      .st_value = 0,
+      .st_size = 0,
+  };
+  user->rela[0] = {
+      .r_offset = reinterpret_cast<ElfW(Addr)>(&user->got_ifunc_sym) - user_base,
+      .r_info = MakeRInfo64(1, kGlobDatType),
+      .r_addend = 0,
+  };
+  user->phdrs[0] = prov->phdrs[0];
+  user->phdrs[1] = prov->phdrs[1];
+  user->phdrs[2] = {
+      .p_type = PT_DYNAMIC,
+      .p_flags = PF_R,
+      .p_vaddr = reinterpret_cast<ElfW(Addr)>(user->dyns) - user_base,
+      .p_filesz = sizeof(user->dyns),
+      .p_memsz = sizeof(user->dyns),
+      .p_align = alignof(ElfW(Dyn)),
+  };
+  user->phdrs[3] = prov->phdrs[4];
+  size_t ud = 0;
+  user->dyns[ud++] = {DT_HASH, {reinterpret_cast<ElfW(Addr)>(user->sysv_hash) - user_base}};
+  user->dyns[ud++] = {DT_STRTAB, {reinterpret_cast<ElfW(Addr)>(user->strtab) - user_base}};
+  user->dyns[ud++] = {DT_STRSZ, {sizeof(user->strtab)}};
+  user->dyns[ud++] = {DT_SYMTAB, {reinterpret_cast<ElfW(Addr)>(user->symtab) - user_base}};
+  user->dyns[ud++] = {DT_SYMENT, {sizeof(ElfW(Sym))}};
+  user->dyns[ud++] = {DT_SONAME, {1}};
+  user->dyns[ud++] = {DT_RELA, {reinterpret_cast<ElfW(Addr)>(user->rela) - user_base}};
+  user->dyns[ud++] = {DT_RELASZ, {sizeof(user->rela)}};
+  user->dyns[ud++] = {DT_RELAENT, {sizeof(ElfW(Rela))}};
+  user->dyns[ud++] = {DT_NULL, {0}};
+  ASSERT_EQ(0, mprotect(user, 4096, PROT_READ));
+
+  {
+    ProtectedDataGuard protect_guard;
+    android_namespace_t ns;
+    ns.set_name("default");
+    ScopedTestSoinfo sentinel(&ns, "ld-sentinel");
+    ScopedTestSoinfo user_si(&ns, "libifunc_user.so");
+    ScopedTestSoinfo prov_si(&ns, "libifunc_prov.so");
+    user_si->phdr = user->phdrs;
+    user_si->phnum = 4;
+    user_si->base = user_base;
+    user_si->size = sizeof(IfuncUserImage);
+    user_si->load_bias = user_base;
+    user_si->generate_handle();
+    prov_si->phdr = prov->phdrs;
+    prov_si->phnum = 5;
+    prov_si->base = prov_base;
+    prov_si->size = sizeof(IfuncProviderImage);
+    prov_si->load_bias = prov_base;
+    prov_si->generate_handle();
+    ResetTestSolist(sentinel.get());
+    solist_add_soinfo(user_si.get());
+    solist_add_soinfo(prov_si.get());
+    ns.add_soinfo(user_si.get());
+    ns.add_soinfo(prov_si.get());
+
+    // find_libraries(): prelink and allocate DLS for the whole batch, relocate
+    // each module breadth-first from the root of its local group, apply the
+    // deferred ifunc relocations of the whole batch, then protect RELRO.
+    std::vector<soinfo*> batch;
+    if (other_module) {
+      batch.push_back(user_si.get());
+    }
+    batch.push_back(prov_si.get());
+    soinfo_list_t global_group;
+    soinfo_list_t local_group;
+    for (soinfo* si : batch) {
+      ASSERT_TRUE(si->prelink_image()) << linker_get_error_buffer();
+      local_group.push_back(si);
+    }
+    ASSERT_TRUE(allocate_dls_batch(batch, false)) << linker_get_error_buffer();
+    const ElfW(Addr) prov_dls_bias = prov_si->dls_bias();
+    ASSERT_NE(0u, prov_dls_bias);
+    SymbolLookupList lookup_list(global_group, local_group);
+
+    g_ifunc_provider_image = prov;
+    g_ifunc_resolver_reads.clear();
+    g_dls_ifunc_deferral_disabled_for_testing = !deferral;
+    bool linked = true;
+    for (soinfo* si : batch) {
+      linked = linked && si->link_image(lookup_list, batch.front(), nullptr, nullptr,
+                                        /*defer_finish=*/true);
+      // PT_GNU_RELRO stays writable until finish_link_image().
+      EXPECT_TRUE(!linked || ProcMapsContainsVma(si->base + 4096, "", "rw-p"));
+    }
+    for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+      linked = linked && (*it)->finalize_deferred_ifunc_relocs();
+      EXPECT_FALSE((*it)->has_deferred_ifunc_relocs());
+    }
+    for (soinfo* si : batch) {
+      linked = linked && si->finish_link_image(nullptr, nullptr);
+      EXPECT_TRUE(!linked || ProcMapsContainsVma(si->base + 4096, "", "r--p"));
+    }
+    g_dls_ifunc_deferral_disabled_for_testing = false;
+    g_ifunc_provider_image = nullptr;
+    ASSERT_TRUE(linked) << linker_get_error_buffer();
+
+    EXPECT_EQ(prov_dls_bias, prov->got_dls);
+    EXPECT_EQ(impl, other_module ? user->got_ifunc_sym : prov->got_ifunc);
+    EXPECT_EQ(1u, g_ifunc_resolver_reads.size());
+    *out_ok = g_ifunc_resolver_reads.size() == 1 && g_ifunc_resolver_reads[0] == kIfuncDlsValue;
+    ResetTestSolist(nullptr);
+  }
+  munmap(user, sizeof(IfuncUserImage));
+  munmap(prov, sizeof(IfuncProviderImage));
+}
+
+}  // namespace
+
+TEST(DlsLinkerIntegrationTest, IfuncResolverReadsHiddenDlsDataForEveryRelocationOrder) {
+  if (page_size() != 4096) {
+    GTEST_SKIP() << "Fixed 4 KiB image layout requires 4 KiB OS page size";
+  }
+  using S = IfuncSlot;
+  using T = IfuncTrigger;
+  using Tab = IfuncTable;
+  // clang-format off
+  const IfuncCase kCases[] = {
+      // name                                    slot             trigger               table              first  table-order
+      {"relr       irelative    rela",           S::kDlsRelr,     T::kIrelative,        Tab::kRela,        false, true},
+      {"relr       own-symbol   rela",           S::kDlsRelr,     T::kOwnSymbol,        Tab::kRela,        false, true},
+      {"relr       other-module",                S::kDlsRelr,     T::kOtherModuleFirst, Tab::kRela,        false, false},
+      {"rela       irelative    rela after",     S::kRela,        T::kIrelative,        Tab::kRela,        false, true},
+      {"rela       irelative    rela before",    S::kRela,        T::kIrelative,        Tab::kRela,        true,  false},
+      {"rela       irelative    jmprel",         S::kRela,        T::kIrelative,        Tab::kJmprel,      false, true},
+      {"rela       own-symbol   rela after",     S::kRela,        T::kOwnSymbol,        Tab::kRela,        false, true},
+      {"rela       own-symbol   rela before",    S::kRela,        T::kOwnSymbol,        Tab::kRela,        true,  false},
+      {"rela       own-symbol   android-rela",   S::kRela,        T::kOwnSymbol,        Tab::kAndroidRela, false, false},
+      {"rela       own-symbol   jmprel",         S::kRela,        T::kOwnSymbol,        Tab::kJmprel,      false, true},
+      {"rela       other-module",                S::kRela,        T::kOtherModuleFirst, Tab::kRela,        false, false},
+      {"android    irelative    rela",           S::kAndroidRela, T::kIrelative,        Tab::kRela,        false, true},
+      {"android    irelative    jmprel",         S::kAndroidRela, T::kIrelative,        Tab::kJmprel,      false, true},
+      {"android    own-symbol   android after",  S::kAndroidRela, T::kOwnSymbol,        Tab::kAndroidRela, false, true},
+      {"android    own-symbol   android before", S::kAndroidRela, T::kOwnSymbol,        Tab::kAndroidRela, true,  false},
+      {"android    own-symbol   rela",           S::kAndroidRela, T::kOwnSymbol,        Tab::kRela,        false, true},
+      {"android    other-module",                S::kAndroidRela, T::kOtherModuleFirst, Tab::kRela,        false, false},
+  };
+  // clang-format on
+  printf("IFUNC-MATRIX %-38s %-12s %s\n", "slot / resolver relocation / table", "table-order",
+         "deferred");
+  for (const IfuncCase& c : kCases) {
+    SCOPED_TRACE(c.name);
+    bool ok_in_table_order = false;
+    bool ok_deferred = false;
+    ASSERT_NO_FATAL_FAILURE(RunIfuncCase(c, /*deferral=*/false, &ok_in_table_order));
+    ASSERT_NO_FATAL_FAILURE(RunIfuncCase(c, /*deferral=*/true, &ok_deferred));
+    printf("IFUNC-MATRIX %-38s %-12s %s\n", c.name, ok_in_table_order ? "ok" : "FAIL",
+           ok_deferred ? "ok" : "FAIL");
+    EXPECT_EQ(c.ok_in_table_order, ok_in_table_order);
+    EXPECT_TRUE(ok_deferred);
+  }
 }
 
 TEST(DlsLinkerIntegrationTest, CrossNamespaceCopyReloc) {

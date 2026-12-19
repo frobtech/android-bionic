@@ -249,10 +249,18 @@ struct soinfo {
   void call_destructors();
   void call_pre_init_constructors();
   bool prelink_image(bool deterministic_memtag_globals = false);
+  // Relocates the module. Normally it also applies the relocations that
+  // relocate() deferred (see should_defer_ifunc_resolver) and then calls
+  // finish_link_image(). If defer_finish is true it does neither: the caller
+  // links a batch of modules, and once link_image() has completed for all of
+  // them calls finalize_deferred_ifunc_relocs() and then finish_link_image()
+  // for each one.
   bool link_image(const SymbolLookupList& lookup_list, soinfo* local_group_root,
                   const android_dlextinfo* extinfo, size_t* relro_fd_offset,
                   bool defer_finish = false);
-  bool finish_link_image(const android_dlextinfo* extinfo, size_t* relro_fd_offset);
+  // Protects PT_GNU_RELRO and writes or maps the shared RELRO file. This comes
+  // after all relocations, including the deferred ones, have been applied.
+  [[nodiscard]] bool finish_link_image(const android_dlextinfo* extinfo, size_t* relro_fd_offset);
   bool protect_relro();
   bool protect_16kib_app_compat_code();
   bool protect_16kib_app_compat_rwx_mode();
@@ -460,6 +468,24 @@ struct soinfo {
   bool has_deferred_copy_relocs() const;
   [[nodiscard]] bool finalize_deferred_copy_relocs();
 
+  // A dynamic linker must apply all of a module's non-ifunc relocations before it
+  // runs any ifunc resolver defined in that module, whether the resolver is
+  // reached by the module's own R_*_IRELATIVE or by a relocation, in any module,
+  // that names one of its STT_GNU_IFUNC symbols. An ordinary hidden variable is
+  // addressed PC-relatively and so is usable by a resolver at any time, but a
+  // hidden variable in PT_DLS is addressed through a GOT slot that needs a
+  // DLS-relative relocation. So relocations that would run a resolver of a
+  // module with PT_DLS whose link_image() has not completed are recorded
+  // instead, and applied by finalize_deferred_ifunc_relocs(), which must run
+  // before finish_link_image() protects their targets.
+  bool should_defer_ifunc_resolver(const soinfo* resolver_si) const;
+  void add_deferred_ifunc_reloc(void* target, soinfo* def_si, const ElfW(Sym)* def_sym,
+                                ElfW(Addr) resolver, ElfW(Addr) addend, size_t width,
+                                bool pc_relative, bool apply_memtag);
+  bool has_deferred_ifunc_relocs() const;
+  [[nodiscard]] bool finalize_deferred_ifunc_relocs();
+  void clear_deferred_ifunc_relocs();
+
  private:
   struct DeferredCopyReloc {
     void* dst = nullptr;
@@ -467,6 +493,22 @@ struct soinfo {
     const ElfW(Sym)* def_sym = nullptr;
     size_t size = 0;
   };
+
+  // Stores <resolved function address> + addend (minus the address of the
+  // target if pc_relative) in the `width` bytes at target. The function is
+  // either def_sym in def_si (an STT_GNU_IFUNC symbol) or, for R_*_IRELATIVE,
+  // the result of calling the resolver at `resolver` (def_si is null).
+  struct DeferredIfuncReloc {
+    void* target = nullptr;
+    soinfo* def_si = nullptr;
+    const ElfW(Sym)* def_sym = nullptr;
+    ElfW(Addr) resolver = 0;
+    ElfW(Addr) addend = 0;
+    uint8_t width = sizeof(ElfW(Addr));
+    bool pc_relative = false;
+    bool apply_memtag = false;
+  };
+
   bool is_image_linked() const;
   void set_image_linked();
 
@@ -579,10 +621,17 @@ struct soinfo {
   size_t dls_relr_count_ = 0;
   std::vector<DeferredCopyReloc> deferred_copy_relocs_;
   bool defer_relro_protection_ = false;
+  std::vector<DeferredIfuncReloc> deferred_ifunc_relocs_;
 };
 
 // This function is used by dlvsym() to calculate hash of sym_ver
 uint32_t calculate_elf_hash(const char* name);
+
+#if defined(LINKER_DLS_TEST)
+// Makes should_defer_ifunc_resolver() always return false, so that tests can
+// show what deferring ifunc resolvers fixes.
+extern bool g_dls_ifunc_deferral_disabled_for_testing;
+#endif
 
 const ElfW(Sym)* soinfo_do_lookup(const char* name, const version_info* vi,
                                   soinfo** si_found_in, const SymbolLookupList& lookup_list);

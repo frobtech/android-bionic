@@ -31,6 +31,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -46,6 +47,7 @@
 #include "linker_relocate.h"
 #include "linker_utils.h"
 #include "platform/bionic/mte.h"
+#include "platform/bionic/page.h"
 #include "private/bionic_arc4random.h"
 #include "private/bionic_globals.h"
 
@@ -988,4 +990,100 @@ bool soinfo::finalize_deferred_copy_relocs() {
     }
   }
   return true;
+}
+
+#if defined(LINKER_DLS_TEST)
+bool g_dls_ifunc_deferral_disabled_for_testing = false;
+#endif
+
+bool soinfo::should_defer_ifunc_resolver(const soinfo* resolver_si) const {
+#if defined(LINKER_DLS_TEST)
+  if (g_dls_ifunc_deferral_disabled_for_testing) {
+    return false;
+  }
+#endif
+  if (is_linker() || !is_lp64_or_has_min_version(7)) {
+    return false;
+  }
+  // A module whose link_image() has completed has all its non-ifunc relocations
+  // applied, so its resolvers can run at once.
+  return resolver_si != nullptr && resolver_si->pt_dls() != nullptr &&
+         !resolver_si->is_image_linked();
+}
+
+void soinfo::add_deferred_ifunc_reloc(void* target, soinfo* def_si, const ElfW(Sym)* def_sym,
+                                      ElfW(Addr) resolver, ElfW(Addr) addend, size_t width,
+                                      bool pc_relative, bool apply_memtag) {
+  CHECK(is_lp64_or_has_min_version(7));
+  deferred_ifunc_relocs_.push_back(DeferredIfuncReloc{
+      .target = target,
+      .def_si = def_si,
+      .def_sym = def_sym,
+      .resolver = resolver,
+      .addend = addend,
+      .width = static_cast<uint8_t>(width),
+      .pc_relative = pc_relative,
+      .apply_memtag = apply_memtag,
+  });
+}
+
+bool soinfo::has_deferred_ifunc_relocs() const {
+  return is_lp64_or_has_min_version(7) && !deferred_ifunc_relocs_.empty();
+}
+
+void soinfo::clear_deferred_ifunc_relocs() {
+  if (is_lp64_or_has_min_version(7)) {
+    deferred_ifunc_relocs_.clear();
+  }
+}
+
+// Called after link_image() and before finish_link_image(): the code of this
+// module and of every module it refers to is executable, and PT_GNU_RELRO is
+// still writable, except in 16 KiB app compat mode.
+bool soinfo::finalize_deferred_ifunc_relocs() {
+  if (!has_deferred_ifunc_relocs()) {
+    return true;
+  }
+
+  // Run the resolvers first, then store the results.
+  std::vector<ElfW(Addr)> values;
+  values.reserve(deferred_ifunc_relocs_.size());
+  for (const DeferredIfuncReloc& entry : deferred_ifunc_relocs_) {
+    ElfW(Addr) value;
+    if (entry.def_si == nullptr) {
+      value = call_ifunc_resolver(entry.resolver);
+    } else {
+      if (entry.def_si != this && !entry.def_si->is_image_linked()) {
+        DL_ERR("\"%s\" refers to an ifunc in \"%s\", which is not relocated yet", get_realpath(),
+               entry.def_si->get_realpath());
+        return false;
+      }
+      value = entry.def_si->resolve_symbol_address(entry.def_sym);
+      if (entry.apply_memtag) {
+        value = entry.def_si->apply_memtag_if_mte_globals(value);
+      }
+    }
+    value += entry.addend;
+    if (entry.pc_relative) {
+      value -= reinterpret_cast<ElfW(Addr)>(entry.target);
+    }
+    values.push_back(value);
+  }
+
+  // In 16 KiB app compat mode, link_image() has made the code and RELRO region
+  // read-only and executable, and no resolver can run while it is writable.
+  if (!unprotect_16kib_app_compat_code()) {
+    DL_ERR("can't make compat loaded binary \"%s\" writable: %m", get_realpath());
+    return false;
+  }
+  for (size_t i = 0; i < values.size(); ++i) {
+    const DeferredIfuncReloc& entry = deferred_ifunc_relocs_[i];
+    if (entry.width == sizeof(ElfW(Addr))) {
+      *static_cast<ElfW(Addr)*>(entry.target) = values[i];
+    } else {
+      *static_cast<Elf32_Addr*>(entry.target) = static_cast<Elf32_Addr>(values[i]);
+    }
+  }
+  deferred_ifunc_relocs_.clear();
+  return protect_16kib_app_compat_code();
 }

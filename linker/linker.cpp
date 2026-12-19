@@ -1640,7 +1640,12 @@ bool find_libraries(android_namespace_t* ns,
   // so cross-DSO SHN_DLS symbolic relocations and DT_DLS_RELR see finalized
   // dls_bias() values across the entire load closure.
   std::vector<soinfo*> dls_batch;
+  // The modules relocated by step 6, in order, with the extinfo each was given.
+  std::vector<std::pair<soinfo*, const android_dlextinfo*>> relocated;
   auto dls_rollback_guard = android::base::make_scope_guard([&]() {
+    for (const auto& entry : relocated) {
+      entry.first->clear_deferred_ifunc_relocs();
+    }
     for (soinfo* batch_si : dls_batch) {
       if (!batch_si->is_linked()) {
         release_soinfo_dls(batch_si);
@@ -1662,6 +1667,8 @@ bool find_libraries(android_namespace_t* ns,
       return false;
     }
   }
+  const bool load_has_dls = std::any_of(dls_batch.begin(), dls_batch.end(),
+                                        [](soinfo* si) { return si->pt_dls() != nullptr; });
 
   // Step 4: Construct the global group. DF_1_GLOBAL bit is force set for LD_PRELOADed libs because
   // they must be added to the global group. Note: The DF_1_GLOBAL bit for a library is normally set
@@ -1748,7 +1755,15 @@ bool find_libraries(android_namespace_t* ns,
           __libc_shared_globals()->load_hook(si->load_bias, si->phdr, si->phnum);
         }
         lookup_list.set_dt_symbolic_lib(si->has_DT_SYMBOLIC ? si : nullptr);
-        if (!si->link_image(lookup_list, local_group_root, link_extinfo, &relro_fd_offset) ||
+        // In a load with PT_DLS, relocate only: the relocations that run ifunc
+        // resolvers of modules with PT_DLS, and the RELRO protection that has to
+        // follow them, wait until every module of this load has been relocated.
+        // A module can be in the local groups of more than one root.
+        if (load_has_dls && !si->has_completed_link_image()) {
+          relocated.emplace_back(si, link_extinfo);
+        }
+        if (!si->link_image(lookup_list, local_group_root, link_extinfo, &relro_fd_offset,
+                            /*defer_finish=*/load_has_dls) ||
             !get_cfi_shadow()->AfterLoad(si, solist_get_head())) {
           return false;
         }
@@ -1758,6 +1773,26 @@ bool find_libraries(android_namespace_t* ns,
     });
 
     if (!linked) {
+      return false;
+    }
+  }
+
+  // Every module of this load now has its non-ifunc relocations applied, so the
+  // relocations that run ifunc resolvers of modules with PT_DLS can be applied.
+  // Modules were relocated starting from the roots, so going backwards applies
+  // those of a dependency before those of the modules that use it. This
+  // precedes the deferred COPY relocations, which may copy objects holding
+  // pointers to ifuncs.
+  for (auto it = relocated.rbegin(); it != relocated.rend(); ++it) {
+    if (!it->first->finalize_deferred_ifunc_relocs()) {
+      return false;
+    }
+  }
+
+  // Now PT_GNU_RELRO can be protected and shared, in the order the modules were
+  // relocated, which is the order of their contents in the shared RELRO file.
+  for (const auto& [si, link_extinfo] : relocated) {
+    if (!si->finish_link_image(link_extinfo, &relro_fd_offset)) {
       return false;
     }
   }
@@ -3447,10 +3482,15 @@ bool soinfo::link_image(const SymbolLookupList& lookup_list, soinfo* local_group
   notify_gdb_of_load(this);
   set_image_linked();
 
+  // relocate() left out the relocations that run an ifunc resolver of a module
+  // with PT_DLS that is not fully relocated yet (see should_defer_ifunc_resolver).
+  // Unless the caller does it after linking a whole batch of modules, apply
+  // them now that the rest of this module's relocations are done, and then
+  // protect PT_GNU_RELRO.
   if (defer_finish) {
     return true;
   }
-  return finish_link_image(extinfo, relro_fd_offset);
+  return finalize_deferred_ifunc_relocs() && finish_link_image(extinfo, relro_fd_offset);
 }
 
 bool soinfo::finish_link_image(const android_dlextinfo* extinfo, size_t* relro_fd_offset) {
