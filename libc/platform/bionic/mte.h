@@ -97,13 +97,16 @@ class ScopedDisableMTE {
  public:
   ScopedDisableMTE() {
     if (mte_supported()) {
-      __asm__ __volatile__(".arch_extension mte; mrs %0, tco; msr tco, #1" : "=r"(prev_tco_));
+      __asm__ __volatile__(".arch_extension mte; mrs %0, tco; msr tco, #1"
+                           : "=r"(prev_tco_)
+                           :
+                           : "memory");
     }
   }
 
   ~ScopedDisableMTE() {
     if (mte_supported()) {
-      __asm__ __volatile__(".arch_extension mte; msr tco, %0" : : "r"(prev_tco_));
+      __asm__ __volatile__(".arch_extension mte; msr tco, %0" : : "r"(prev_tco_) : "memory");
     }
   }
 };
