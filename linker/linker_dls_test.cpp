@@ -2253,7 +2253,8 @@ TEST(DlsLinkerIntegrationTest, CrossNamespaceCopyReloc) {
 
 // -----------------------------------------------------------------------------
 // 6. Hardening: Fisher-Yates intra-batch slice permutation, disjoint poisoned
-//    canary redzones (clean alignment gaps and exact neighbor attribution).
+//    canary redzones (clean alignment gaps, MADV_DONTNEED quarantine, and exact
+//    neighbor attribution).
 // -----------------------------------------------------------------------------
 TEST(DlsHardeningTest, DisjointCanaryRedzonesCleanAlignmentGapAndAttribution) {
   android_namespace_t ns;
@@ -2320,7 +2321,14 @@ TEST(DlsHardeningTest, DisjointCanaryRedzonesCleanAlignmentGapAndAttribution) {
       ::testing::KilledBySignal(SIGABRT),
       "dls canary corrupted after \"libcanary_target.so\" in namespace \"canary_ns\"");
 
-  // Verify alignment gaps remain non-resident!
+  // Release(m1) while m2 keeps the slab alive quarantines m1's sub-page slice with canaries.
+  release_soinfo_dls(m1.si());
+  for (size_t off = allocs[0].pre_redzone_offset; off < allocs[0].post_end; ++off) {
+    EXPECT_EQ(DlsAllocator::CanaryByteAt(slabs[0].canary_secret, off),
+              *reinterpret_cast<const uint8_t*>(slabs[0].data_base + off));
+  }
+
+  // Verify alignment gaps and multi-page Release() interior pages remain non-resident!
   if (page_size() == 4096) {
     android_namespace_t gap_ns;
     gap_ns.set_name("gap_ns");
@@ -2343,6 +2351,23 @@ TEST(DlsHardeningTest, DisjointCanaryRedzonesCleanAlignmentGapAndAttribution) {
       for (size_t p = 0; p < gap_pages; ++p) {
         EXPECT_EQ(0u, vec[p] & 1U) << "gap page " << p << " unexpectedly dirtied";
       }
+    }
+
+    // Dirty g0's interior pages, then Release(g0) while g1 keeps the slab alive:
+    // MADV_DONTNEED drops full interior pages without faulting untouched .dlsbss!
+    memset(reinterpret_cast<void*>(g_allocs[0].addr), 0x7f, g_allocs[0].size);
+    release_soinfo_dls(g0.si());
+    const uintptr_t rel_aligned_start =
+        __builtin_align_up(g_slabs[0].data_base + g_allocs[0].pre_redzone_offset, 4096);
+    const uintptr_t rel_aligned_end =
+        (g_slabs[0].data_base + g_allocs[0].post_end) & ~uintptr_t{4095};
+    ASSERT_GT(rel_aligned_end, rel_aligned_start);
+    const size_t rel_pages = (rel_aligned_end - rel_aligned_start) / 4096;
+    std::vector<unsigned char> rel_vec(rel_pages, 1);
+    ASSERT_EQ(0, mincore(reinterpret_cast<void*>(rel_aligned_start),
+                         rel_aligned_end - rel_aligned_start, rel_vec.data()));
+    for (size_t p = 0; p < rel_pages; ++p) {
+      EXPECT_EQ(0u, rel_vec[p] & 1U) << "quarantined interior page " << p << " stayed resident";
     }
   }
 }

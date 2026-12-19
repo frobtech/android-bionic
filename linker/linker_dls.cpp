@@ -688,6 +688,22 @@ void DlsAllocator::Release(soinfo* si) {
 
   if (--slab->ref_count == 0) {
     UnmapSlab(slab);
+    return;
+  }
+
+  // Quarantine the released slice while neighboring modules keep the slab alive:
+  // MADV_DONTNEED full interior pages so untouched .dlsbss pages stay non-resident,
+  // and poison only the partial head and tail pages covering the redzones.
+  const size_t gran = effective_page_size();
+  const size_t aligned_start = __builtin_align_up(alloc.pre_redzone_offset, gran);
+  const size_t aligned_end = alloc.post_end & ~(gran - 1);
+
+  if (aligned_start < aligned_end) {
+    WriteCanaryRange(slab, alloc.pre_redzone_offset, aligned_start);
+    madvise(slab->data_base + aligned_start, aligned_end - aligned_start, MADV_DONTNEED);
+    WriteCanaryRange(slab, aligned_end, alloc.post_end);
+  } else {
+    WriteCanaryRange(slab, alloc.pre_redzone_offset, alloc.post_end);
   }
 }
 

@@ -135,8 +135,8 @@ class DlsAllocator {
   [[nodiscard]] bool AllocateBatch(const std::vector<soinfo*>& batch, bool deterministic = false,
                                    address_space_params* reserved_space = nullptr);
 
-  // Verifies `si`'s redzones and unmaps its backing slab when ref_count
-  // reaches 0.
+  // Verifies `si`'s redzones, quarantines its slice, and unmaps its
+  // backing slab when ref_count reaches 0.
   void Release(soinfo* si);
 
   // Seals all current slabs so subsequent AllocateBatch() calls allocate a new slab.
