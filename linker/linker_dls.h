@@ -45,14 +45,30 @@
 struct address_space_params;
 struct soinfo;
 
+inline constexpr size_t kDlsMteGranuleSize = 16;
 inline constexpr size_t kDlsDefaultRedzoneSize = 32;
 // Minimum data capacity of a slab that is not carved from a caller reservation.
 inline constexpr size_t kDlsMinSlabReservation = 64 * 1024;
+
+enum class DlsMteMode : uint8_t {
+  kDisabled = 0,
+  // Enable PROT_MTE and hardware STG granule tagging when running on an Arm64
+  // target with MTE enabled in the current process.
+  kAutoHardware = 1,
+#if defined(LINKER_DLS_TEST)
+  // Enforce 16 B granule alignment, assign non-repeating neighbor tags
+  // t_i in [1, 15] (t_i != t_{i-1}), maintain the per-16 B-granule tag map, and
+  // embed (uint64_t(t_i) << 56) in dls_bias_ without issuing Arm64 MTE
+  // instructions so unit tests can deterministically verify MTE coloring.
+  kSimulated = 2,
+#endif
+};
 
 struct DlsHardeningConfig {
   bool shuffle_batches = true;
   bool canary_redzones = true;
   size_t redzone_size = kDlsDefaultRedzoneSize;
+  DlsMteMode mte_mode = DlsMteMode::kAutoHardware;
 };
 
 #if defined(LINKER_DLS_TEST)
@@ -66,19 +82,25 @@ struct DlsSlabSnapshot {
   size_t ref_count = 0;
   bool sealed = false;
   bool mapped_by_caller = false;
+  bool mte_active = false;
+  bool mte_hardware = false;
+  uint8_t last_mte_tag = 0;
   uint64_t canary_secret = 0;
   std::string vma_name;
+  std::vector<uint8_t> granule_tags;
 };
 
 struct DlsAllocationSnapshot {
   soinfo* si = nullptr;
   size_t slab_index = 0;
   uintptr_t addr = 0;
+  uintptr_t tagged_addr = 0;
   size_t offset = 0;
   size_t size = 0;
   size_t pre_redzone_offset = 0;
   size_t post_redzone_offset = 0;
   size_t post_end = 0;
+  uint8_t mte_tag = 0;
 };
 #endif  // defined(LINKER_DLS_TEST)
 
@@ -99,11 +121,18 @@ struct DlsAllocationSnapshot {
 //      immediately before and after every slice (`canary_redzones`, leaving
 //      larger alignment gaps untouched/zero-page clean), verified on dlclose /
 //      Release() and explicit VerifyCanaries() checks.
+//   3. Arm64 PROT_MTE 16 B granule neighbor tag coloring (`t_i in [1, 15]`,
+//      `t_i != t_{i-1}`, redzones tagged 0) with top-byte tag embedded in
+//      bits [63:56] of dls_bias_ (`mte_mode`).
 //
-// Scope:
+// Scope and sanitizer interplay:
 //   - Supported for dynamically linked ELF objects loaded by `linker64`/`linker`.
 //     Static-PIE self-relocation (`libc_init_static`) does not allocate
 //     `PT_DLS` arenas; static linkers omit `PT_DLS` for static links.
+//   - `SHF_DLS` globals use per-slice 16 B MTE coloring from this
+//     allocator rather than `DT_AARCH64_MEMTAG_GLOBALS` per-symbol descriptors or
+//     HWASan global frame tags (`linker_relocate.cpp` and `do_dlsym` preserve the
+//     arena tag in `dls_bias_` directly).
 class DlsAllocator {
  public:
   explicit DlsAllocator(const char* ns_name = "default");
@@ -122,8 +151,8 @@ class DlsAllocator {
   // 4 KiB kernel). Must be a power-of-two multiple of OS page_size().
   void set_page_size_for_testing(size_t page_size_override);
 
-  // Installs a deterministic PRNG seed for reproducible permutation tests;
-  // clear_rng_seed_for_testing() restores system randomness.
+  // Installs a deterministic PRNG seed for reproducible permutation and MTE tag
+  // coloring tests; clear_rng_seed_for_testing() restores system randomness.
   void set_rng_seed_for_testing(uint64_t seed);
   void clear_rng_seed_for_testing();
 #endif
@@ -135,7 +164,7 @@ class DlsAllocator {
   [[nodiscard]] bool AllocateBatch(const std::vector<soinfo*>& batch, bool deterministic = false,
                                    address_space_params* reserved_space = nullptr);
 
-  // Verifies `si`'s redzones, quarantines its slice, and unmaps its
+  // Verifies `si`'s redzones, quarantines/untags its granules, and unmaps its
   // backing slab when ref_count reaches 0.
   void Release(soinfo* si);
 
@@ -156,6 +185,7 @@ class DlsAllocator {
   bool has_unsealed_slabs() const;
 
 #if defined(LINKER_DLS_TEST)
+  uint8_t GetGranuleTag(uintptr_t addr) const;
   std::vector<DlsSlabSnapshot> GetSlabSnapshots() const;
   std::vector<DlsAllocationSnapshot> GetAllocationSnapshots() const;
 #endif
@@ -175,8 +205,14 @@ class DlsAllocator {
     size_t ref_count = 0;
     bool sealed = false;
     bool mapped_by_caller = false;
+    bool mte_active = false;
+    bool mte_hardware = false;
+    uint8_t last_mte_tag = 0;
     uint64_t canary_secret = 0;
     std::string vma_name;
+#if defined(LINKER_DLS_TEST)
+    std::vector<uint8_t> granule_tags;
+#endif
   };
 
   struct PlannedSlice {
@@ -196,25 +232,32 @@ class DlsAllocator {
     size_t post_redzone_offset = 0;
     size_t post_end = 0;
     bool has_redzones = false;
+    uint8_t mte_tag = 0;
   };
 
+  bool IsMteActive() const;
+  bool IsHardwareMteEnabled() const;
   size_t EffectiveRedzoneSize() const;
 
   uint32_t DrawUniform(uint32_t upper_bound);
   uint64_t DrawRandom64();
+  uint8_t ChooseNextMteTag(uintptr_t slice_addr, uint8_t prev_tag, bool hardware_mte,
+                           bool deterministic);
 
   bool ComputeSlicePlacement(uintptr_t data_start, size_t start_cursor,
                              const std::vector<soinfo*>& ordered_pending,
                              std::vector<PlannedSlice>* out_slices, size_t* out_end_cursor) const;
-  bool TryAllocateFromActiveSlab(const std::vector<soinfo*>& ordered_pending);
+  bool TryAllocateFromActiveSlab(const std::vector<soinfo*>& ordered_pending, bool deterministic);
   Slab* CreateSlab(const std::vector<soinfo*>& ordered_pending,
                    address_space_params* reserved_space);
-  void CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& slices, size_t end_cursor);
+  void CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& slices, size_t end_cursor,
+                      bool deterministic);
   void WriteCanaryRange(Slab* slab, size_t begin_offset, size_t end_offset) const;
   void CheckSliceCanaries(const Slab* slab, const char* mod_name, size_t pre_redzone_offset,
                           size_t slice_offset, size_t slice_size, size_t post_redzone_offset,
                           size_t post_end) const;
   void VerifyAllocationCanaries(const soinfo* si, const Allocation& alloc) const;
+  void TagSlabGranules(Slab* slab, size_t begin_offset, size_t byte_len, uint8_t tag);
   void ReleaseSlabMapping(Slab* slab);
   void TrimSlabTail(Slab* slab, size_t gran);
   void UnmapSlab(Slab* slab);

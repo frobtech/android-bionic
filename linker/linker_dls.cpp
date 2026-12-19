@@ -36,6 +36,7 @@
 #include <sys/prctl.h>
 
 #include <algorithm>
+#include <optional>
 #include <unordered_set>
 
 #include <async_safe/CHECK.h>
@@ -47,6 +48,7 @@
 #include "linker_namespaces.h"
 #include "linker_soinfo.h"
 #include "linker_utils.h"
+#include "platform/bionic/mte.h"
 #include "platform/bionic/page.h"
 #include "private/bionic_arc4random.h"
 #include "private/bionic_globals.h"
@@ -56,6 +58,9 @@
 #endif
 #ifndef PR_SET_VMA_ANON_NAME
 #define PR_SET_VMA_ANON_NAME 0
+#endif
+#ifndef PROT_MTE
+#define PROT_MTE 0x20
 #endif
 
 namespace {
@@ -232,9 +237,33 @@ void DlsAllocator::clear_rng_seed_for_testing() {
 }
 #endif
 
+bool DlsAllocator::IsHardwareMteEnabled() const {
+#if defined(__aarch64__)
+  return config_.mte_mode == DlsMteMode::kAutoHardware && __libc_mte_enabled() && mte_supported();
+#else
+  return false;
+#endif
+}
+
+bool DlsAllocator::IsMteActive() const {
+#if defined(__LP64__)
+#if defined(LINKER_DLS_TEST)
+  if (config_.mte_mode == DlsMteMode::kSimulated) {
+    return true;
+  }
+#endif
+  return IsHardwareMteEnabled();
+#else
+  return false;
+#endif
+}
+
 size_t DlsAllocator::EffectiveRedzoneSize() const {
   if (!config_.canary_redzones || config_.redzone_size == 0) {
     return 0;
+  }
+  if (IsMteActive()) {
+    return __builtin_align_up(config_.redzone_size, kDlsMteGranuleSize);
   }
   return config_.redzone_size;
 }
@@ -274,6 +303,42 @@ uint64_t DlsAllocator::DrawRandom64() {
   return val;
 }
 
+uint8_t DlsAllocator::ChooseNextMteTag(uintptr_t slice_addr, uint8_t prev_tag, bool hardware_mte,
+                                       bool deterministic) {
+  if (deterministic) {
+    return static_cast<uint8_t>((prev_tag % 15U) + 1U);
+  }
+#if defined(__aarch64__)
+#if defined(LINKER_DLS_TEST)
+  const bool allow_hw_irg = hardware_mte && !use_seeded_rng_;
+#else
+  const bool allow_hw_irg = hardware_mte;
+#endif
+  if (allow_hw_irg) {
+    // Exclude tag 0 (reserved for redzones) and prev_tag (neighbor distinctness).
+    const uint64_t exclude_mask = 1ULL | (prev_tag != 0 ? (1ULL << prev_tag) : 0ULL);
+    void* tagged = insert_random_tag(reinterpret_cast<const void*>(slice_addr), exclude_mask);
+    const uint8_t hw_tag =
+        static_cast<uint8_t>((reinterpret_cast<uintptr_t>(tagged) >> 56) & 0x0fU);
+    if (hw_tag != 0 && hw_tag != prev_tag) {
+      return hw_tag;
+    }
+  }
+#else
+  (void) slice_addr;
+  (void) hardware_mte;
+#endif
+  if (prev_tag == 0) {
+    return static_cast<uint8_t>(1U + DrawUniform(15));
+  }
+  // Pick uniformly from the 14 nonzero tags in [1, 15] \ {prev_tag}.
+  uint8_t pick = static_cast<uint8_t>(1U + DrawUniform(14));
+  if (pick >= prev_tag) {
+    ++pick;
+  }
+  return pick;
+}
+
 bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_cursor,
                                          const std::vector<soinfo*>& ordered_pending,
                                          std::vector<PlannedSlice>* out_slices,
@@ -281,12 +346,14 @@ bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_curs
   out_slices->clear();
   out_slices->reserve(ordered_pending.size());
 
+  const bool mte_active = IsMteActive();
   const size_t redzone = EffectiveRedzoneSize();
   size_t cur = start_cursor;
 
   for (soinfo* si : ordered_pending) {
     const ElfW(Phdr)* phdr = si->pt_dls();
-    const size_t align = std::max<size_t>(static_cast<size_t>(phdr->p_align), 1);
+    const size_t min_align = mte_active ? kDlsMteGranuleSize : 1;
+    const size_t align = std::max<size_t>(static_cast<size_t>(phdr->p_align), min_align);
     const size_t memsz = si->dls_size();
 
     // Reserve a dedicated leading `redzone` past the previous slice's `post_end`
@@ -311,9 +378,22 @@ bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_curs
     if (__builtin_add_overflow(slice_offset, memsz, &post_redzone_offset)) {
       return false;
     }
-    size_t post_end = 0;
-    if (__builtin_add_overflow(post_redzone_offset, redzone, &post_end)) {
+    size_t raw_post_end = 0;
+    if (__builtin_add_overflow(post_redzone_offset, redzone, &raw_post_end)) {
       return false;
+    }
+    // Keep post_redzone_offset right at slice_offset + memsz even when memsz is
+    // not a multiple of kDlsMteGranuleSize: hardware MTE must keep the slice's
+    // tag across the full final granule, so placing canaries in the remaining
+    // tail bytes still detects sub-granule overruns at dlclose(). Rounding
+    // post_end up to a granule boundary (with redzone already granule-aligned)
+    // ensures a full `redzone` of tag-0 MTE granules follows that final granule.
+    size_t post_end = raw_post_end;
+    if (mte_active) {
+      if (__builtin_add_overflow(raw_post_end, kDlsMteGranuleSize - 1, &post_end)) {
+        return false;
+      }
+      post_end &= ~(kDlsMteGranuleSize - 1);
     }
 
     out_slices->push_back(PlannedSlice{
@@ -331,8 +411,11 @@ bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_curs
   return true;
 }
 
-bool DlsAllocator::TryAllocateFromActiveSlab(const std::vector<soinfo*>& ordered_pending) {
-  if (active_slab_ == nullptr || active_slab_->sealed) {
+bool DlsAllocator::TryAllocateFromActiveSlab(const std::vector<soinfo*>& ordered_pending,
+                                             bool deterministic) {
+  if (active_slab_ == nullptr || active_slab_->sealed ||
+      active_slab_->mte_active != IsMteActive() ||
+      active_slab_->mte_hardware != IsHardwareMteEnabled()) {
     return false;
   }
 
@@ -347,7 +430,7 @@ bool DlsAllocator::TryAllocateFromActiveSlab(const std::vector<soinfo*>& ordered
     return false;
   }
 
-  CommitIntoSlab(active_slab_, slices, end_cursor);
+  CommitIntoSlab(active_slab_, slices, end_cursor, deterministic);
   return true;
 }
 
@@ -430,8 +513,15 @@ DlsAllocator::Slab* DlsAllocator::CreateSlab(const std::vector<soinfo*>& ordered
     }
   }
 
+  const bool mte_active = IsMteActive();
+  const bool mte_hardware = IsHardwareMteEnabled();
+  int prot = PROT_READ | PROT_WRITE;
+  if (mte_hardware) {
+    prot |= PROT_MTE;
+  }
+
   uint8_t* data_base = static_cast<uint8_t*>(mapping) + gran;
-  if (mprotect(data_base, data_capacity, PROT_READ | PROT_WRITE) != 0) {
+  if (mprotect(data_base, data_capacity, prot) != 0) {
     DL_ERR("couldn't mprotect %zu-byte dls slab for namespace \"%s\": %s", data_capacity,
            ns_name_.c_str(), strerror(errno));
     if (mapped_by_caller) {
@@ -454,8 +544,15 @@ DlsAllocator::Slab* DlsAllocator::CreateSlab(const std::vector<soinfo*>& ordered
   slab->data_capacity = data_capacity;
   slab->guard_size = gran;
   slab->mapped_by_caller = mapped_by_caller;
+  slab->mte_active = mte_active;
+  slab->mte_hardware = mte_hardware;
   slab->canary_secret = DrawRandom64() ^ reinterpret_cast<uintptr_t>(data_base);
   slab->vma_name = FormatVmaName(ns_name_);
+#if defined(LINKER_DLS_TEST)
+  if (mte_active) {
+    slab->granule_tags.assign(data_capacity / kDlsMteGranuleSize, 0U);
+  }
+#endif
 
   if (prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, data_base, data_capacity, slab->vma_name.c_str()) !=
       0) {
@@ -474,13 +571,48 @@ void DlsAllocator::WriteCanaryRange(Slab* slab, size_t begin_offset, size_t end_
     return;
   }
   CHECK(end_offset <= slab->data_capacity);
+  std::optional<ScopedDisableMTE> disable_mte;
+  if (slab->mte_hardware) {
+    disable_mte.emplace();
+  }
   for (size_t off = begin_offset; off < end_offset; ++off) {
     slab->data_base[off] = CanaryByteAt(slab->canary_secret, off);
   }
 }
 
+void DlsAllocator::TagSlabGranules(Slab* slab, size_t begin_offset, size_t byte_len, uint8_t tag) {
+  if (!slab->mte_active || byte_len == 0) {
+    return;
+  }
+  CHECK(begin_offset % kDlsMteGranuleSize == 0);
+  const size_t aligned_len = __builtin_align_up(byte_len, kDlsMteGranuleSize);
+  CHECK(begin_offset + aligned_len <= slab->data_capacity);
+
+#if defined(LINKER_DLS_TEST) || defined(__aarch64__)
+  const size_t num_granules = aligned_len / kDlsMteGranuleSize;
+#endif
+#if defined(LINKER_DLS_TEST)
+  const size_t first_granule = begin_offset / kDlsMteGranuleSize;
+  for (size_t g = 0; g < num_granules; ++g) {
+    slab->granule_tags[first_granule + g] = tag;
+  }
+#elif !defined(__aarch64__)
+  (void) tag;
+#endif
+
+#if defined(__aarch64__)
+  if (slab->mte_hardware) {
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(slab->data_base) + begin_offset;
+    const uintptr_t tagged_base = base_addr | (static_cast<uintptr_t>(tag) << 56);
+    for (size_t g = 0; g < num_granules; ++g) {
+      set_memory_tag(reinterpret_cast<void*>(tagged_base + g * kDlsMteGranuleSize));
+    }
+  }
+#endif
+}
+
 void DlsAllocator::CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& slices,
-                                  size_t end_cursor) {
+                                  size_t end_cursor, bool deterministic) {
   const uintptr_t data_start = reinterpret_cast<uintptr_t>(slab->data_base);
   const bool canary_enabled = EffectiveRedzoneSize() > 0;
 
@@ -495,7 +627,20 @@ void DlsAllocator::CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& s
       WriteCanaryRange(slab, slice.post_redzone_offset, slice.post_end);
     }
 
-    const ElfW(Addr) bias = static_cast<ElfW(Addr)>(data_start + slice.slice_offset);
+    const uintptr_t untagged_addr = data_start + slice.slice_offset;
+    uint8_t tag = 0;
+    if (slab->mte_active) {
+      tag = ChooseNextMteTag(untagged_addr, slab->last_mte_tag, slab->mte_hardware, deterministic);
+      slab->last_mte_tag = tag;
+      TagSlabGranules(slab, slice.slice_offset, slice.memsz, tag);
+    }
+
+#if defined(__LP64__)
+    const ElfW(Addr) bias =
+        static_cast<ElfW(Addr)>(untagged_addr | (static_cast<uintptr_t>(tag) << 56));
+#else
+    const ElfW(Addr) bias = static_cast<ElfW(Addr)>(untagged_addr);
+#endif
 
     slice.si->set_dls_bias(bias);
     ++slab->ref_count;
@@ -507,6 +652,7 @@ void DlsAllocator::CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& s
         .post_redzone_offset = slice.post_redzone_offset,
         .post_end = slice.post_end,
         .has_redzones = canary_enabled,
+        .mte_tag = tag,
     };
   }
 
@@ -542,7 +688,7 @@ bool DlsAllocator::AllocateBatch(const std::vector<soinfo*>& batch, bool determi
   const bool use_reserved = deterministic && reserved_space != nullptr &&
                             reserved_space->start_addr != nullptr &&
                             reserved_space->reserved_size > 0;
-  if (!use_reserved && TryAllocateFromActiveSlab(pending)) {
+  if (!use_reserved && TryAllocateFromActiveSlab(pending, deterministic)) {
     return true;
   }
 
@@ -557,7 +703,7 @@ bool DlsAllocator::AllocateBatch(const std::vector<soinfo*>& batch, bool determi
   CHECK(ComputeSlicePlacement(data_start, 0, pending, &slices, &end_cursor));
   CHECK(end_cursor <= slab->data_capacity);
 
-  CommitIntoSlab(slab, slices, end_cursor);
+  CommitIntoSlab(slab, slices, end_cursor, deterministic);
   if (slab->mapped_by_caller) {
     slab->sealed = true;
   } else {
@@ -576,6 +722,10 @@ void DlsAllocator::CheckSliceCanaries(const Slab* slab, const char* mod_name,
   char safe_mod_buf[128];
   CopySafeCString(safe_mod_buf, sizeof(safe_mod_buf), mod_name, "<unknown>");
 
+  std::optional<ScopedDisableMTE> disable_mte;
+  if (slab->mte_hardware) {
+    disable_mte.emplace();
+  }
   for (size_t off = pre_redzone_offset; off < slice_offset; ++off) {
     const uint8_t expected = CanaryByteAt(slab->canary_secret, off);
     const uint8_t actual = slab->data_base[off];
@@ -705,6 +855,30 @@ void DlsAllocator::Release(soinfo* si) {
   } else {
     WriteCanaryRange(slab, alloc.pre_redzone_offset, alloc.post_end);
   }
+  if (slab->mte_active) {
+    const size_t slice_end = alloc.offset + alloc.size;
+    if (aligned_start < aligned_end) {
+      // Pages given back with MADV_DONTNEED come back zero-filled with tag 0.
+      // Retag only the parts of the slice outside them: tagging the rest would
+      // fault those pages in again.
+      if (alloc.offset < aligned_start) {
+        TagSlabGranules(slab, alloc.offset, std::min(aligned_start, slice_end) - alloc.offset, 0U);
+      }
+      if (slice_end > aligned_end) {
+        const size_t tail = std::max(aligned_end, alloc.offset);
+        TagSlabGranules(slab, tail, slice_end - tail, 0U);
+      }
+#if defined(LINKER_DLS_TEST)
+      const size_t mid_begin = std::max(alloc.offset, aligned_start);
+      const size_t mid_end = std::min(slice_end, aligned_end);
+      for (size_t g = mid_begin / kDlsMteGranuleSize; g * kDlsMteGranuleSize < mid_end; ++g) {
+        slab->granule_tags[g] = 0U;
+      }
+#endif
+    } else {
+      TagSlabGranules(slab, alloc.offset, alloc.size, 0U);
+    }
+  }
 }
 
 void DlsAllocator::Seal() {
@@ -737,9 +911,29 @@ void DlsAllocator::TrimSlabTail(Slab* slab, size_t gran) {
   }
   prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, tail, tail_size, nullptr);
   slab->data_capacity = used;
+#if defined(LINKER_DLS_TEST)
+  if (slab->mte_active) {
+    slab->granule_tags.resize(used / kDlsMteGranuleSize);
+  }
+#endif
 }
 
 #if defined(LINKER_DLS_TEST)
+uint8_t DlsAllocator::GetGranuleTag(uintptr_t addr) const {
+  const uintptr_t untagged = untag_dls_address(addr);
+  for (const auto& slab : slabs_) {
+    if (!slab->mte_active || slab->data_base == nullptr) {
+      continue;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(slab->data_base);
+    if (untagged >= base && untagged - base < slab->data_capacity) {
+      const size_t idx = (untagged - base) / kDlsMteGranuleSize;
+      return idx < slab->granule_tags.size() ? slab->granule_tags[idx] : 0U;
+    }
+  }
+  return 0U;
+}
+
 std::vector<DlsSlabSnapshot> DlsAllocator::GetSlabSnapshots() const {
   std::vector<DlsSlabSnapshot> result;
   result.reserve(slabs_.size());
@@ -754,8 +948,12 @@ std::vector<DlsSlabSnapshot> DlsAllocator::GetSlabSnapshots() const {
         .ref_count = slab->ref_count,
         .sealed = slab->sealed,
         .mapped_by_caller = slab->mapped_by_caller,
+        .mte_active = slab->mte_active,
+        .mte_hardware = slab->mte_hardware,
+        .last_mte_tag = slab->last_mte_tag,
         .canary_secret = slab->canary_secret,
         .vma_name = slab->vma_name,
+        .granule_tags = slab->granule_tags,
     });
   }
   return result;
@@ -772,15 +970,23 @@ std::vector<DlsAllocationSnapshot> DlsAllocator::GetAllocationSnapshots() const 
 
   for (const auto& [si, alloc] : allocations_) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(alloc.slab->data_base);
+    const uintptr_t untagged = base + alloc.offset;
+#if defined(__LP64__)
+    const uintptr_t tagged = untagged | (static_cast<uintptr_t>(alloc.mte_tag) << 56);
+#else
+    const uintptr_t tagged = untagged;
+#endif
     result.push_back(DlsAllocationSnapshot{
         .si = si,
         .slab_index = slab_indices[alloc.slab],
-        .addr = base + alloc.offset,
+        .addr = untagged,
+        .tagged_addr = tagged,
         .offset = alloc.offset,
         .size = alloc.size,
         .pre_redzone_offset = alloc.pre_redzone_offset,
         .post_redzone_offset = alloc.post_redzone_offset,
         .post_end = alloc.post_end,
+        .mte_tag = alloc.mte_tag,
     });
   }
 

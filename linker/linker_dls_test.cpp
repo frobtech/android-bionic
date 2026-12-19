@@ -676,6 +676,7 @@ TEST(DlsAllocatorTest, PrototypeCopyIsPlainMemcpyOfWholeFileImage) {
   ns.set_name("copy_ns");
   DlsHardeningConfig cfg;
   cfg.canary_redzones = false;
+  cfg.mte_mode = DlsMteMode::kDisabled;
   ns.dls_allocator().set_hardening_config(cfg);
 
   // A mostly-zero image: a few non-zero bytes separated by zero runs of several
@@ -2254,7 +2255,7 @@ TEST(DlsLinkerIntegrationTest, CrossNamespaceCopyReloc) {
 // -----------------------------------------------------------------------------
 // 6. Hardening: Fisher-Yates intra-batch slice permutation, disjoint poisoned
 //    canary redzones (clean alignment gaps, MADV_DONTNEED quarantine, and exact
-//    neighbor attribution).
+//    neighbor attribution), and Arm64 PROT_MTE 16 B granule neighbor tag coloring.
 // -----------------------------------------------------------------------------
 TEST(DlsHardeningTest, DisjointCanaryRedzonesCleanAlignmentGapAndAttribution) {
   android_namespace_t ns;
@@ -2263,6 +2264,7 @@ TEST(DlsHardeningTest, DisjointCanaryRedzonesCleanAlignmentGapAndAttribution) {
   cfg.shuffle_batches = false;
   cfg.canary_redzones = true;
   cfg.redzone_size = 32;
+  cfg.mte_mode = DlsMteMode::kDisabled;
   ns.dls_allocator().set_hardening_config(cfg);
   ns.dls_allocator().set_rng_seed_for_testing(0xcafe1234deadbeefULL);
 
@@ -2370,4 +2372,148 @@ TEST(DlsHardeningTest, DisjointCanaryRedzonesCleanAlignmentGapAndAttribution) {
       EXPECT_EQ(0u, rel_vec[p] & 1U) << "quarantined interior page " << p << " stayed resident";
     }
   }
+}
+
+TEST(DlsHardeningTest, Arm64MteNeighborTagColoringAndTaggedPointerPropagation) {
+  ProtectedDataGuard protect_guard;
+  android_namespace_t mte_ns;
+  mte_ns.set_name("mte_ns");
+  DlsHardeningConfig cfg;
+  cfg.shuffle_batches = true;
+  cfg.canary_redzones = true;
+  cfg.redzone_size = 32;
+  cfg.mte_mode = DlsMteMode::kSimulated;
+  mte_ns.dls_allocator().set_hardening_config(cfg);
+  mte_ns.dls_allocator().set_rng_seed_for_testing(0x5eedface12345678ULL);
+
+  constexpr size_t kTotalMods = 128;
+  const size_t sizes[] = {1, 7, 15, 16, 17, 31, 32, 33, 48, 65};
+  std::vector<std::unique_ptr<MiniRelocModule>> mods;
+  std::vector<soinfo*> batch1;
+  std::vector<soinfo*> batch2;
+  for (size_t i = 0; i < kTotalMods; ++i) {
+    const size_t memsz = sizes[i % (sizeof(sizes) / sizeof(sizes[0]))];
+    const size_t filesz = (memsz + 1) / 2;
+    mods.push_back(std::make_unique<MiniRelocModule>(&mte_ns, "libmte_" + std::to_string(i) + ".so",
+                                                     filesz, memsz, 8,
+                                                     static_cast<uint8_t>(i + 1)));
+    if (i < 64) {
+      batch1.push_back(mods.back()->si());
+    } else {
+      batch2.push_back(mods.back()->si());
+    }
+  }
+
+  ASSERT_TRUE(mte_ns.dls_allocator().AllocateBatch(batch1, /*deterministic=*/false));
+  ASSERT_TRUE(mte_ns.dls_allocator().AllocateBatch(batch2, /*deterministic=*/false));
+
+  const auto allocs = mte_ns.dls_allocator().GetAllocationSnapshots();
+  ASSERT_EQ(kTotalMods, allocs.size());
+
+  std::set<uint8_t> seen_tags;
+  for (size_t i = 0; i < allocs.size(); ++i) {
+    const auto& a = allocs[i];
+    EXPECT_EQ(0u, a.addr % kDlsMteGranuleSize);
+    EXPECT_GE(a.mte_tag, 1u);
+    EXPECT_LE(a.mte_tag, 15u);
+    seen_tags.insert(a.mte_tag);
+    EXPECT_EQ(a.tagged_addr, a.si->dls_bias());
+    EXPECT_EQ(a.mte_tag, static_cast<uint8_t>(a.si->dls_bias() >> 56));
+
+    // Every granule inside [addr, aligned_end) carries mte_tag, while
+    // adjacent redzone granules immediately before and after carry tag 0.
+    EXPECT_EQ(0u, mte_ns.dls_allocator().GetGranuleTag(a.addr - 16));
+    const size_t aligned_size = __builtin_align_up(a.size, kDlsMteGranuleSize);
+    for (size_t off = 0; off < aligned_size; off += kDlsMteGranuleSize) {
+      EXPECT_EQ(a.mte_tag, mte_ns.dls_allocator().GetGranuleTag(a.addr + off));
+    }
+    EXPECT_EQ(0u, mte_ns.dls_allocator().GetGranuleTag(a.addr + aligned_size));
+
+    if (i > 0 && allocs[i - 1].slab_index == a.slab_index) {
+      EXPECT_NE(allocs[i - 1].mte_tag, a.mte_tag) << "adjacent slices at index " << i;
+    }
+  }
+  EXPECT_GE(seen_tags.size(), 10u);
+
+  // Releasing a middle slice resets its granules to tag 0 while keeping neighbor tags intact.
+  const auto mid = allocs[10];
+  const auto next = allocs[11];
+  release_soinfo_dls(mid.si);
+  EXPECT_EQ(0u, mte_ns.dls_allocator().GetGranuleTag(mid.addr));
+  EXPECT_EQ(next.mte_tag, mte_ns.dls_allocator().GetGranuleTag(next.addr));
+
+  // Verify end-to-end tagged dls_bias propagation through DT_DLS_RELR, dlsym, and dladdr.
+  DecodeTestDsoImage tagged_img;
+  PopulateValidDecodeImage(&tagged_img);
+  const ElfW(Addr) base = reinterpret_cast<ElfW(Addr)>(&tagged_img);
+  const ElfW(Addr) proto_vaddr = reinterpret_cast<ElfW(Addr)>(tagged_img.proto_bytes) - base;
+  *reinterpret_cast<uint64_t*>(tagged_img.proto_bytes + 16) = 8;
+  tagged_img.dls_relr_entries[0] = proto_vaddr + 16;
+  tagged_img.dyns[6] = {DT_DLS_RELR,
+                        {reinterpret_cast<ElfW(Addr)>(tagged_img.dls_relr_entries) - base}};
+  tagged_img.dyns[7] = {DT_DLS_RELRSZ, {sizeof(ElfW(Relr))}};
+  tagged_img.dyns[9] = {DT_NULL, {0}};
+
+  ScopedTestSoinfo sentinel(&mte_ns, "ld-sentinel");
+  ScopedTestSoinfo dso(&mte_ns, "libmte_dso.so");
+  dso->phdr = tagged_img.phdrs;
+  dso->phnum = 3;
+  dso->base = base;
+  dso->size = sizeof(tagged_img);
+  dso->load_bias = base;
+  dso->generate_handle();
+  ResetTestSolist(sentinel.get());
+  solist_add_soinfo(dso.get());
+  mte_ns.add_soinfo(dso.get());
+
+  ASSERT_TRUE(dso->prelink_image());
+  ASSERT_TRUE(mte_ns.dls_allocator().AllocateBatch({dso.get()}, false));
+  const ElfW(Addr) tagged_rbias = dso->dls_bias();
+  const uint8_t dso_tag = static_cast<uint8_t>(tagged_rbias >> 56);
+  EXPECT_GE(dso_tag, 1u);
+  ASSERT_TRUE(dso->link_image(SymbolLookupList(dso.get()), dso.get(), nullptr, nullptr));
+
+  // Redirected DT_DLS_RELR slot inside the arena holds the tagged pointer!
+  const uint64_t relocated_slot =
+      *reinterpret_cast<const uint64_t*>(untag_dls_address(tagged_rbias) + 16);
+  EXPECT_EQ(tagged_rbias + 8, relocated_slot);
+
+  void* sym_addr = nullptr;
+  ASSERT_TRUE(do_dlsym(dso->to_handle(), "rel_var", nullptr, reinterpret_cast<const void*>(base),
+                       &sym_addr));
+  EXPECT_EQ(reinterpret_cast<void*>(tagged_rbias + 16), sym_addr);
+
+  Dl_info dl_info = {};
+  ASSERT_NE(0, do_dladdr(reinterpret_cast<const void*>(tagged_rbias + 20), &dl_info));
+  EXPECT_STREQ("rel_var", dl_info.dli_sname);
+  EXPECT_EQ(reinterpret_cast<void*>(tagged_rbias + 16), dl_info.dli_saddr);
+  ResetTestSolist(nullptr);
+}
+
+TEST(DlsHardeningTest, MteWithoutRedzonesHasNoCanariesToCheck) {
+  android_namespace_t ns;
+  ns.set_name("mte_packed_ns");
+  DlsHardeningConfig cfg;
+  cfg.shuffle_batches = false;
+  cfg.canary_redzones = false;
+  cfg.redzone_size = 0;
+  cfg.mte_mode = DlsMteMode::kSimulated;
+  ns.dls_allocator().set_hardening_config(cfg);
+  ns.dls_allocator().set_rng_seed_for_testing(0x0ddba11c0ffee000ULL);
+
+  // Sizes that are not a multiple of the granule round each slice's extent up,
+  // past the end of the segment, without any redzone there.
+  MiniRelocModule m1(&ns, "libpacked_a.so", /*filesz=*/4, /*memsz=*/8, /*align=*/8, 0x11);
+  MiniRelocModule m2(&ns, "libpacked_b.so", /*filesz=*/4, /*memsz=*/24, /*align=*/8, 0x22);
+  ASSERT_TRUE(ns.dls_allocator().AllocateBatch({m1.si(), m2.si()}, /*deterministic=*/false));
+  const auto allocs = ns.dls_allocator().GetAllocationSnapshots();
+  ASSERT_EQ(2u, allocs.size());
+  EXPECT_GT(allocs[0].post_end, allocs[0].post_redzone_offset);
+
+  // Neither checking nor releasing finds a corrupted redzone.
+  ns.dls_allocator().VerifyCanaries();
+  release_soinfo_dls(m1.si());
+  ns.dls_allocator().VerifyCanaries();
+  release_soinfo_dls(m2.si());
+  EXPECT_EQ(0u, ns.dls_allocator().slab_count());
 }
