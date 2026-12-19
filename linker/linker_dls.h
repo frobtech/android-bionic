@@ -71,6 +71,32 @@ struct DlsHardeningConfig {
   DlsMteMode mte_mode = DlsMteMode::kAutoHardware;
 };
 
+// Applies the settings in `value` to *config and returns whether every setting
+// was understood. Settings that are not understood leave *config unchanged.
+// `value` is a comma-separated list of:
+//   shuffle=0|1      shuffle_batches
+//   redzones=0|<N>   0 disables canary redzones; otherwise N bytes on each side
+//                    of every slice (a multiple of 8 from 8 to 240)
+//   mte=off|0|auto|1 mte_mode kDisabled or kAutoHardware
+//   packed           shorthand for shuffle=0,redzones=0
+//   shuffle          shorthand for shuffle=1,redzones=0
+//   redzones         shorthand for shuffle=0,redzones=32
+//   hardened         shorthand for shuffle=1,redzones=32,mte=auto (the default)
+// '.' can be written for ',' and ':' or '_' for '=' (shuffle_1.redzones_16 or
+// packed.mte:off), for launchers that do not let a boot parameter's value
+// contain ',' or '='.
+// This is the syntax of the ro.boot.bionic_dls and debug.ld.dls system
+// properties. It does not allocate.
+bool ParseDlsHardeningProperty(const char* value, DlsHardeningConfig* config);
+
+// The configuration that every DlsAllocator starts with.
+const DlsHardeningConfig& process_dls_hardening_config();
+
+// Sets process_dls_hardening_config() and the configuration of every existing
+// DlsAllocator. It applies to slabs created afterwards, so it must be called
+// before anything is allocated.
+void set_process_dls_hardening_config(const DlsHardeningConfig& config);
+
 #if defined(LINKER_DLS_TEST)
 struct DlsSlabSnapshot {
   uintptr_t mapping_base = 0;

@@ -664,6 +664,165 @@ TEST(DlsAllocatorTest, SubPagePackingSingleCopyVmaNameAndGuardPages) {
       ::testing::KilledBySignal(SIGSEGV), "");
 }
 
+// ro.boot.bionic_dls / debug.ld.dls syntax, and its effect on slice layout.
+TEST(DlsAllocatorTest, HardeningPropertySelectsShuffleRedzonesAndMte) {
+  const DlsHardeningConfig defaults;
+  EXPECT_TRUE(defaults.shuffle_batches);
+  EXPECT_TRUE(defaults.canary_redzones);
+  EXPECT_EQ(32u, defaults.redzone_size);
+  EXPECT_EQ(DlsMteMode::kAutoHardware, defaults.mte_mode);
+
+  struct Expect {
+    const char* value;
+    bool understood;
+    bool shuffle;
+    size_t redzone;  // 0 means canary_redzones is false.
+    DlsMteMode mte;
+  };
+  const Expect kExpect[] = {
+      {"", true, true, 32, DlsMteMode::kAutoHardware},
+      // The four shuffle x redzones combinations.
+      {"redzones=0,shuffle=0", true, false, 0, DlsMteMode::kAutoHardware},
+      {"redzones=0,shuffle=1", true, true, 0, DlsMteMode::kAutoHardware},
+      {"redzones=32,shuffle=0", true, false, 32, DlsMteMode::kAutoHardware},
+      {"redzones=32,shuffle=1", true, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle=0", true, false, 32, DlsMteMode::kAutoHardware},
+      {"redzones=8", true, true, 8, DlsMteMode::kAutoHardware},
+      {"redzones=240", true, true, 240, DlsMteMode::kAutoHardware},
+      {"mte=off", true, true, 32, DlsMteMode::kDisabled},
+      {"mte=0", true, true, 32, DlsMteMode::kDisabled},
+      {"mte=off,mte=auto", true, true, 32, DlsMteMode::kAutoHardware},
+      {"mte=off,mte=1", true, true, 32, DlsMteMode::kAutoHardware},
+      {"packed", true, false, 0, DlsMteMode::kAutoHardware},
+      {"packed,mte=off", true, false, 0, DlsMteMode::kDisabled},
+      {"mte=off,packed,hardened", true, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle=0,,mte=off,", true, false, 32, DlsMteMode::kDisabled},
+      // The same four combinations as single words.
+      {"packed", true, false, 0, DlsMteMode::kAutoHardware},
+      {"shuffle", true, true, 0, DlsMteMode::kAutoHardware},
+      {"redzones", true, false, 32, DlsMteMode::kAutoHardware},
+      {"hardened", true, true, 32, DlsMteMode::kAutoHardware},
+      // Only "hardened" sets mte.
+      {"mte=off,shuffle", true, true, 0, DlsMteMode::kDisabled},
+      {"mte=off,redzones", true, false, 32, DlsMteMode::kDisabled},
+      // A later setting overrides part of a shorthand.
+      {"redzones,redzones=16", true, false, 16, DlsMteMode::kAutoHardware},
+      {"shuffle,shuffle=0", true, false, 0, DlsMteMode::kAutoHardware},
+      // And written without ',' and '='.
+      {"redzones:0.shuffle:0", true, false, 0, DlsMteMode::kAutoHardware},
+      {"shuffle:1.redzones:0", true, true, 0, DlsMteMode::kAutoHardware},
+      {"shuffle_0.redzones_32", true, false, 32, DlsMteMode::kAutoHardware},
+      {"shuffle_1.redzones_32", true, true, 32, DlsMteMode::kAutoHardware},
+      {"packed.mte:off", true, false, 0, DlsMteMode::kDisabled},
+      {"shuffle.mte_off", true, true, 0, DlsMteMode::kDisabled},
+      {"redzones.mte_0", true, false, 32, DlsMteMode::kDisabled},
+      {"mte_off.mte_auto", true, true, 32, DlsMteMode::kAutoHardware},
+      {"mte:off.hardened", true, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones_240.shuffle_0", true, false, 240, DlsMteMode::kAutoHardware},
+      // The forms can be mixed.
+      {"shuffle:0,redzones=16.mte_0", true, false, 16, DlsMteMode::kDisabled},
+      {"shuffle:0..mte:off.", true, false, 32, DlsMteMode::kDisabled},
+      // Settings that are not understood change nothing; the others still apply.
+      {"shuffle=2", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle=", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle=01", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle:", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle_", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle:2", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle_2", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle;0", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle0", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffled=0", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle=:0", false, true, 32, DlsMteMode::kAutoHardware},
+      {"shuffle__0", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones:12", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones_", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones_off", false, true, 32, DlsMteMode::kAutoHardware},
+      {"mte", false, true, 32, DlsMteMode::kAutoHardware},
+      {"mte_", false, true, 32, DlsMteMode::kAutoHardware},
+      {"mteoff", false, true, 32, DlsMteMode::kAutoHardware},
+      {"packed:1", false, true, 32, DlsMteMode::kAutoHardware},
+      {"packed_1", false, true, 32, DlsMteMode::kAutoHardware},
+      {"Shuffle", false, true, 32, DlsMteMode::kAutoHardware},
+      // '+' and ';' do not separate settings.
+      {"shuffle:0+redzones:16", false, true, 32, DlsMteMode::kAutoHardware},
+      {"packed;mte_off", false, true, 32, DlsMteMode::kAutoHardware},
+      {"bogus.shuffle:0.redzones_16.mte:off", false, false, 16, DlsMteMode::kDisabled},
+      {"redzones=", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones=4", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones=12", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones=248", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones=1000", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones=3x", false, true, 32, DlsMteMode::kAutoHardware},
+      {"redzones=-8", false, true, 32, DlsMteMode::kAutoHardware},
+      {"mte=sync", false, true, 32, DlsMteMode::kAutoHardware},
+      {"Packed", false, true, 32, DlsMteMode::kAutoHardware},
+      {"packed ", false, true, 32, DlsMteMode::kAutoHardware},
+      {"bogus,shuffle=0,redzones=16,mte=off", false, false, 16, DlsMteMode::kDisabled},
+  };
+  for (const Expect& e : kExpect) {
+    SCOPED_TRACE(e.value);
+    DlsHardeningConfig config;
+    EXPECT_EQ(e.understood, ParseDlsHardeningProperty(e.value, &config));
+    EXPECT_EQ(e.shuffle, config.shuffle_batches);
+    EXPECT_EQ(e.redzone != 0, config.canary_redzones);
+    EXPECT_EQ(e.redzone, config.redzone_size);
+    EXPECT_EQ(e.mte, config.mte_mode);
+  }
+
+  // The process-wide configuration reaches allocators that already exist and
+  // those created later, and decides how slices are laid out.
+  const DlsHardeningConfig saved = process_dls_hardening_config();
+  auto restore =
+      android::base::make_scope_guard([&]() { set_process_dls_hardening_config(saved); });
+  android_namespace_t existing_ns;
+  existing_ns.set_name("existing");
+  constexpr size_t kModules = 16;
+  constexpr size_t kSize = 64;
+  for (const char* value : {"redzones=0,shuffle=0", "redzones=0,shuffle=1", "redzones=32,shuffle=0",
+                            "redzones=32,shuffle=1", "redzones=16,shuffle=0"}) {
+    SCOPED_TRACE(value);
+    DlsHardeningConfig config;
+    ASSERT_TRUE(ParseDlsHardeningProperty(value, &config));
+    ASSERT_TRUE(ParseDlsHardeningProperty("mte=off", &config));
+    set_process_dls_hardening_config(config);
+    EXPECT_EQ(config.redzone_size, existing_ns.dls_allocator().hardening_config().redzone_size);
+    EXPECT_EQ(config.shuffle_batches,
+              existing_ns.dls_allocator().hardening_config().shuffle_batches);
+
+    android_namespace_t ns;
+    ns.set_name("later");
+    EXPECT_EQ(config.redzone_size, ns.dls_allocator().hardening_config().redzone_size);
+    EXPECT_EQ(config.shuffle_batches, ns.dls_allocator().hardening_config().shuffle_batches);
+    EXPECT_EQ(DlsMteMode::kDisabled, ns.dls_allocator().hardening_config().mte_mode);
+    ns.dls_allocator().set_rng_seed_for_testing(0x243f6a8885a308d3ULL);
+
+    std::vector<std::unique_ptr<MiniRelocModule>> mods;
+    std::vector<soinfo*> batch;
+    for (size_t i = 0; i < kModules; ++i) {
+      mods.push_back(std::make_unique<MiniRelocModule>(&ns, "libh" + std::to_string(i) + ".so",
+                                                       kSize / 2, kSize, 8));
+      batch.push_back(mods.back()->si());
+    }
+    ASSERT_TRUE(ns.dls_allocator().AllocateBatch(batch, /*deterministic=*/false));
+    const auto allocs = ns.dls_allocator().GetAllocationSnapshots();  // In address order.
+    ASSERT_EQ(kModules, allocs.size());
+    bool in_batch_order = true;
+    for (size_t i = 0; i < kModules; ++i) {
+      SCOPED_TRACE(i);
+      // Each slice costs its own size plus a redzone on each side, and nothing else.
+      EXPECT_EQ(config.redzone_size + i * (kSize + 2 * config.redzone_size), allocs[i].offset);
+      EXPECT_EQ(allocs[i].offset - config.redzone_size, allocs[i].pre_redzone_offset);
+      EXPECT_EQ(allocs[i].offset + kSize + config.redzone_size, allocs[i].post_end);
+      in_batch_order = in_batch_order && allocs[i].si == batch[i];
+    }
+    EXPECT_EQ(!config.shuffle_batches, in_batch_order);
+    for (soinfo* si : batch) {
+      release_soinfo_dls(si);
+    }
+  }
+}
+
 // The loader copies the whole PT_DLS file image with one plain memcpy: every
 // byte of [0, p_filesz) is written, zero bytes and whole zero pages included,
 // and nothing past p_filesz is written.

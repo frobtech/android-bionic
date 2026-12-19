@@ -82,6 +82,100 @@ constexpr uint64_t kCanaryPayloadMask = 0x0000ffffffffffffULL;
 // seal_all_dls_arenas()).
 constinit DlsAllocator* g_allocator_list_head = nullptr;
 
+// Constant-initialized, because namespaces (and so their allocators) are
+// constructed by static initializers in other files.
+constinit DlsHardeningConfig g_process_hardening_config;
+
+bool TokenIs(const char* begin, const char* end, const char* literal) {
+  const size_t len = strlen(literal);
+  return static_cast<size_t>(end - begin) == len && memcmp(begin, literal, len) == 0;
+}
+
+// Returns the part of [begin, end) after `key` and a '=', ':' or '_', or null if
+// it doesn't start with those.
+const char* TokenValue(const char* begin, const char* end, const char* key) {
+  const size_t len = strlen(key);
+  if (static_cast<size_t>(end - begin) <= len || memcmp(begin, key, len) != 0 ||
+      (begin[len] != '=' && begin[len] != ':' && begin[len] != '_')) {
+    return nullptr;
+  }
+  return begin + len + 1;
+}
+
+bool IsSettingSeparator(char c) {
+  return c == ',' || c == '.';
+}
+
+bool ApplyHardeningSetting(const char* begin, const char* end, DlsHardeningConfig* config) {
+  if (TokenIs(begin, end, "packed")) {
+    config->shuffle_batches = false;
+    config->canary_redzones = false;
+    config->redzone_size = 0;
+    return true;
+  }
+  if (TokenIs(begin, end, "shuffle")) {
+    config->shuffle_batches = true;
+    config->canary_redzones = false;
+    config->redzone_size = 0;
+    return true;
+  }
+  if (TokenIs(begin, end, "redzones")) {
+    config->shuffle_batches = false;
+    config->canary_redzones = true;
+    config->redzone_size = kDlsDefaultRedzoneSize;
+    return true;
+  }
+  if (TokenIs(begin, end, "hardened")) {
+    config->shuffle_batches = true;
+    config->canary_redzones = true;
+    config->redzone_size = kDlsDefaultRedzoneSize;
+    config->mte_mode = DlsMteMode::kAutoHardware;
+    return true;
+  }
+  if (const char* v = TokenValue(begin, end, "shuffle")) {
+    if (TokenIs(v, end, "0") || TokenIs(v, end, "1")) {
+      config->shuffle_batches = *v == '1';
+      return true;
+    }
+    return false;
+  }
+  if (const char* v = TokenValue(begin, end, "mte")) {
+    if (TokenIs(v, end, "off") || TokenIs(v, end, "0")) {
+      config->mte_mode = DlsMteMode::kDisabled;
+      return true;
+    }
+    if (TokenIs(v, end, "auto") || TokenIs(v, end, "1")) {
+      config->mte_mode = DlsMteMode::kAutoHardware;
+      return true;
+    }
+    return false;
+  }
+  if (const char* v = TokenValue(begin, end, "redzones")) {
+    if (v == end || end - v > 3) {
+      return false;
+    }
+    size_t size = 0;
+    for (const char* p = v; p != end; ++p) {
+      if (*p < '0' || *p > '9') {
+        return false;
+      }
+      size = size * 10 + static_cast<size_t>(*p - '0');
+    }
+    if (size == 0) {
+      config->canary_redzones = false;
+      config->redzone_size = 0;
+      return true;
+    }
+    if (size < 8 || size > 240 || size % 8 != 0) {
+      return false;
+    }
+    config->canary_redzones = true;
+    config->redzone_size = size;
+    return true;
+  }
+  return false;
+}
+
 void CopySafeCString(char* dst, size_t dst_cap, const char* src, const char* fallback) {
   if (dst_cap == 0) {
     return;
@@ -170,6 +264,7 @@ uint8_t DlsAllocator::CanaryByteAt(uint64_t secret, size_t byte_offset) {
 }
 
 DlsAllocator::DlsAllocator(const char* ns_name) {
+  config_ = g_process_hardening_config;
   set_namespace_name(ns_name);
   prev_allocator_ = nullptr;
   next_allocator_ = g_allocator_list_head;
@@ -203,6 +298,37 @@ DlsAllocator::~DlsAllocator() {
 void DlsAllocator::set_namespace_name(const char* ns_name) {
   ns_name_ = (ns_name != nullptr && ns_name[0] != '\0') ? ns_name : "default";
   CopySafeCString(ns_name_buf_, sizeof(ns_name_buf_), ns_name, "default");
+}
+
+bool ParseDlsHardeningProperty(const char* value, DlsHardeningConfig* config) {
+  if (value == nullptr || config == nullptr) {
+    return false;
+  }
+  bool all_understood = true;
+  const char* begin = value;
+  while (*begin != '\0') {
+    const char* end = begin;
+    while (*end != '\0' && !IsSettingSeparator(*end)) {
+      ++end;
+    }
+    if (begin != end && !ApplyHardeningSetting(begin, end, config)) {
+      all_understood = false;
+    }
+    begin = *end != '\0' ? end + 1 : end;
+  }
+  return all_understood;
+}
+
+const DlsHardeningConfig& process_dls_hardening_config() {
+  return g_process_hardening_config;
+}
+
+void set_process_dls_hardening_config(const DlsHardeningConfig& config) {
+  g_process_hardening_config = config;
+  for (DlsAllocator* alloc = g_allocator_list_head; alloc != nullptr;
+       alloc = alloc->next_registered_allocator()) {
+    alloc->set_hardening_config(config);
+  }
 }
 
 void DlsAllocator::set_hardening_config(const DlsHardeningConfig& config) {

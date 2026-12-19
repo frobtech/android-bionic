@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
+#include <sys/system_properties.h>
 
 #include "linker.h"
 #include "linker_auxv.h"
@@ -290,6 +291,28 @@ static void platform_properties_init() {
 #endif
 }
 
+// Lets one system image run with any DlsAllocator hardening configuration, for
+// measuring and debugging. ro.boot.bionic_dls comes from the bootloader
+// (androidboot.bionic_dls); if it is not set, debug.ld.dls is used, except in
+// AT_SECURE processes. See ParseDlsHardeningProperty() for the syntax. This runs
+// after system properties are initialized and before anything is loaded; the
+// namespaces that already exist were constructed with the default configuration.
+static void init_dls_hardening_from_properties() {
+  char value[PROP_VALUE_MAX] = {};
+  const char* name = "ro.boot.bionic_dls";
+  if (__system_property_get(name, value) <= 0) {
+    name = "debug.ld.dls";
+    if (getauxval(AT_SECURE) != 0 || __system_property_get(name, value) <= 0) {
+      return;
+    }
+  }
+  DlsHardeningConfig config = process_dls_hardening_config();
+  if (!ParseDlsHardeningProperty(value, &config)) {
+    DL_WARN("ignoring settings that are not understood in %s=\"%s\"", name, value);
+  }
+  set_process_dls_hardening_config(config);
+}
+
 static ElfW(Addr) linker_main(KernelArgumentBlock& args, const char* exe_to_load) {
   ProtectedDataGuard guard;
 
@@ -309,6 +332,8 @@ static ElfW(Addr) linker_main(KernelArgumentBlock& args, const char* exe_to_load
   linker_debuggerd_init();
 
   g_linker_logger.ResetState();
+
+  init_dls_hardening_from_properties();
 
   // Enable debugging logs?
   const char* LD_DEBUG = getenv("LD_DEBUG");
