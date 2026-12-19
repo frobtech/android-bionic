@@ -48,6 +48,7 @@
 #include "linker_soinfo.h"
 #include "linker_utils.h"
 #include "platform/bionic/page.h"
+#include "private/bionic_arc4random.h"
 #include "private/bionic_globals.h"
 
 #ifndef PR_SET_VMA
@@ -74,6 +75,15 @@ bool IsValidVmaNameChar(char c) {
   }
   return c != '\\' && c != '`' && c != '$' && c != '[' && c != ']';
 }
+
+#if defined(LINKER_DLS_TEST)
+uint64_t SplitMix64(uint64_t* state) {
+  uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+#endif
 
 // Maps an aligned size `alloc_size` whose starting address is guaranteed to be
 // aligned to `alignment` (a power-of-two multiple of OS page_size()).
@@ -159,6 +169,10 @@ void DlsAllocator::set_namespace_name(const char* ns_name) {
   ns_name_ = (ns_name != nullptr && ns_name[0] != '\0') ? ns_name : "default";
 }
 
+void DlsAllocator::set_hardening_config(const DlsHardeningConfig& config) {
+  config_ = config;
+}
+
 size_t DlsAllocator::effective_page_size() const {
 #if defined(LINKER_DLS_TEST)
   return page_size_override_ != 0 ? page_size_override_ : page_size();
@@ -173,7 +187,36 @@ void DlsAllocator::set_page_size_for_testing(size_t page_size_override) {
         (powerof2(page_size_override) && page_size_override >= page_size()));
   page_size_override_ = page_size_override;
 }
+
+void DlsAllocator::set_rng_seed_for_testing(uint64_t seed) {
+  use_seeded_rng_ = true;
+  rng_state_ = seed;
+}
+
+void DlsAllocator::clear_rng_seed_for_testing() {
+  use_seeded_rng_ = false;
+  rng_state_ = 0;
+}
 #endif
+
+uint32_t DlsAllocator::DrawUniform(uint32_t upper_bound) {
+  if (upper_bound <= 1) {
+    return 0;
+  }
+#if defined(LINKER_DLS_TEST)
+  if (use_seeded_rng_) {
+    const uint32_t threshold = (0U - upper_bound) % upper_bound;
+    for (;;) {
+      const uint32_t r = static_cast<uint32_t>(SplitMix64(&rng_state_));
+      const uint64_t prod = static_cast<uint64_t>(r) * static_cast<uint64_t>(upper_bound);
+      if (static_cast<uint32_t>(prod) >= threshold) {
+        return static_cast<uint32_t>(prod >> 32);
+      }
+    }
+  }
+#endif
+  return __libc_arc4random_uniform_or_zero(upper_bound);
+}
 
 bool DlsAllocator::ComputeSlicePlacement(uintptr_t data_start, size_t start_cursor,
                                          const std::vector<soinfo*>& ordered_pending,
@@ -392,6 +435,13 @@ bool DlsAllocator::AllocateBatch(const std::vector<soinfo*>& batch, bool determi
 
   if (pending.empty()) {
     return true;
+  }
+
+  if (!deterministic && config_.shuffle_batches && pending.size() > 1) {
+    for (size_t i = pending.size() - 1; i > 0; --i) {
+      const size_t j = DrawUniform(static_cast<uint32_t>(i + 1));
+      std::swap(pending[i], pending[j]);
+    }
   }
 
   const bool use_reserved = deterministic && reserved_space != nullptr &&

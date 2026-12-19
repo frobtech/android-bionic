@@ -702,6 +702,63 @@ TEST(DlsAllocatorTest, PrototypeCopyIsPlainMemcpyOfWholeFileImage) {
   }
 }
 
+TEST(DlsAllocatorTest, ShuffleBatchesPermutesSlicesWithinBatch) {
+  static constexpr size_t kCount = 8;
+  static constexpr size_t kMemSize = 64;
+  constexpr uint64_t kSeed = 0x5eed5eed12345678ULL;
+
+  auto make_batch = [](android_namespace_t* ns, const char* prefix,
+                       std::vector<std::unique_ptr<MiniRelocModule>>* mods) {
+    std::vector<soinfo*> batch;
+    for (size_t i = 0; i < kCount; ++i) {
+      mods->push_back(std::make_unique<MiniRelocModule>(
+          ns, std::string(prefix) + std::to_string(i) + ".so", /*filesz=*/8, kMemSize,
+          /*align=*/16, static_cast<uint8_t>(i)));
+      batch.push_back(mods->back()->si());
+    }
+    return batch;
+  };
+  auto by_address = [](std::vector<soinfo*> sis) {
+    std::sort(sis.begin(), sis.end(), [](soinfo* a, soinfo* b) {
+      return untag_dls_address(a->dls_bias()) < untag_dls_address(b->dls_bias());
+    });
+    return sis;
+  };
+
+  // With shuffle_batches (the default), the slices of a batch are placed in a
+  // random order, still aligned and disjoint.
+  android_namespace_t ns;
+  ns.set_name("shuffle_ns");
+  ns.dls_allocator().set_rng_seed_for_testing(kSeed);
+  std::vector<std::unique_ptr<MiniRelocModule>> mods;
+  const std::vector<soinfo*> batch = make_batch(&ns, "libshuffle_", &mods);
+  ASSERT_TRUE(ns.dls_allocator().AllocateBatch(batch, /*deterministic=*/false));
+  const std::vector<soinfo*> placed = by_address(batch);
+  EXPECT_NE(batch, placed);
+  for (size_t i = 0; i < kCount; ++i) {
+    EXPECT_EQ(0u, untag_dls_address(placed[i]->dls_bias()) % 16);
+    if (i > 0) {
+      EXPECT_GE(untag_dls_address(placed[i]->dls_bias()),
+                untag_dls_address(placed[i - 1]->dls_bias()) + kMemSize);
+    }
+  }
+
+  // A deterministic batch (for shared RELRO), and any batch with
+  // shuffle_batches off, keeps the batch order.
+  for (bool deterministic : {true, false}) {
+    android_namespace_t ordered_ns;
+    ordered_ns.set_name("ordered_ns");
+    DlsHardeningConfig cfg = ordered_ns.dls_allocator().hardening_config();
+    cfg.shuffle_batches = deterministic;
+    ordered_ns.dls_allocator().set_hardening_config(cfg);
+    ordered_ns.dls_allocator().set_rng_seed_for_testing(kSeed);
+    std::vector<std::unique_ptr<MiniRelocModule>> ordered_mods;
+    const std::vector<soinfo*> ordered = make_batch(&ordered_ns, "libordered_", &ordered_mods);
+    ASSERT_TRUE(ordered_ns.dls_allocator().AllocateBatch(ordered, deterministic));
+    EXPECT_EQ(ordered, by_address(ordered)) << "deterministic=" << deterministic;
+  }
+}
+
 TEST(DlsAllocatorTest, SixteenKiBPageDensityZygoteForkSealDlcloseAndRollback) {
   constexpr size_t k16KiB = 16384;
   constexpr size_t kNumZygoteLibs = 60;

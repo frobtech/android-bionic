@@ -48,6 +48,10 @@ struct soinfo;
 // Minimum data capacity of a slab that is not carved from a caller reservation.
 inline constexpr size_t kDlsMinSlabReservation = 64 * 1024;
 
+struct DlsHardeningConfig {
+  bool shuffle_batches = true;
+};
+
 #if defined(LINKER_DLS_TEST)
 struct DlsSlabSnapshot {
   uintptr_t mapping_base = 0;
@@ -82,6 +86,9 @@ struct DlsAllocationSnapshot {
 // fork()) closes the current slabs so post-fork() dlopen() calls allocate fresh
 // per-app slabs instead of dirtying shared pre-fork() Zygote pages.
 //
+// Hardening features (configurable via DlsHardeningConfig):
+//   1. Fisher-Yates intra-batch slice permutation (`shuffle_batches`).
+//
 // Scope:
 //   - Supported for dynamically linked ELF objects loaded by `linker64`/`linker`.
 //     Static-PIE self-relocation (`libc_init_static`) does not allocate
@@ -94,12 +101,20 @@ class DlsAllocator {
   void set_namespace_name(const char* ns_name);
   const std::string& namespace_name() const { return ns_name_; }
 
+  const DlsHardeningConfig& hardening_config() const { return config_; }
+  void set_hardening_config(const DlsHardeningConfig& config);
+
   size_t effective_page_size() const;
 
 #if defined(LINKER_DLS_TEST)
   // Overrides the slab/guard page granule for unit tests (e.g. 16 KiB on a
   // 4 KiB kernel). Must be a power-of-two multiple of OS page_size().
   void set_page_size_for_testing(size_t page_size_override);
+
+  // Installs a deterministic PRNG seed for reproducible permutation tests;
+  // clear_rng_seed_for_testing() restores system randomness.
+  void set_rng_seed_for_testing(uint64_t seed);
+  void clear_rng_seed_for_testing();
 #endif
 
   // Allocates arena slices for all modules in `batch` that carry a non-empty
@@ -154,6 +169,8 @@ class DlsAllocator {
     size_t size = 0;
   };
 
+  uint32_t DrawUniform(uint32_t upper_bound);
+
   bool ComputeSlicePlacement(uintptr_t data_start, size_t start_cursor,
                              const std::vector<soinfo*>& ordered_pending,
                              std::vector<PlannedSlice>* out_slices, size_t* out_end_cursor) const;
@@ -166,8 +183,11 @@ class DlsAllocator {
   void UnmapSlab(Slab* slab);
 
   std::string ns_name_;
+  DlsHardeningConfig config_;
 #if defined(LINKER_DLS_TEST)
   size_t page_size_override_ = 0;
+  bool use_seeded_rng_ = false;
+  uint64_t rng_state_ = 0;
 #endif
   DlsAllocator* prev_allocator_ = nullptr;
   DlsAllocator* next_allocator_ = nullptr;
