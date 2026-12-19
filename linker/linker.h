@@ -107,6 +107,7 @@ bool get_transparent_hugepages_supported();
 
 void set_16kb_appcompat_mode(bool enable_app_compat);
 bool get_16kb_appcompat_mode();
+void do_android_seal_dls();
 
 bool init_anonymous_namespace(const char* shared_lib_sonames, const char* library_search_path);
 android_namespace_t* create_namespace(const void* caller_addr,

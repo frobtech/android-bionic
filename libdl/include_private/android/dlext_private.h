@@ -33,4 +33,11 @@ __BEGIN_DECLS
  */
 void android_set_16kb_appcompat_mode(bool enable_app_compat);
 
+/**
+ * Seals all currently active PT_DLS arena slabs across all linker
+ * namespaces prior to Zygote fork() so post-fork() dlopen() calls allocate
+ * fresh per-app slabs instead of dirtying shared Zygote pages.
+ */
+void android_seal_dls(void);
+
 __END_DECLS

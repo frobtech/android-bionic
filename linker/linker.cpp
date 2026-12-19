@@ -3848,3 +3848,11 @@ void purge_unused_memory() {
   // it is not worth munmap()'ing those pages.
   TypeBasedAllocator<LoadTask>::purge();
 }
+
+void do_android_seal_dls() {
+  if (!has_unsealed_dls_slabs()) {
+    return;
+  }
+  ProtectedDataGuard guard;
+  seal_all_dls_arenas();
+}

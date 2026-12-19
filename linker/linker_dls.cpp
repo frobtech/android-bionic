@@ -63,7 +63,8 @@ namespace {
 constexpr size_t kMaxAnonVmaNameLen = 79;
 
 // Intrusive doubly-linked list of live per-namespace DlsAllocator
-// instances (mutated under g_dl_mutex and walked by release_soinfo_dls()).
+// instances (mutated under g_dl_mutex and walked by release_soinfo_dls() and
+// seal_all_dls_arenas()).
 constinit DlsAllocator* g_allocator_list_head = nullptr;
 
 bool IsValidVmaNameChar(char c) {
@@ -601,5 +602,34 @@ void release_soinfo_dls(soinfo* si) {
     if (si->dls_bias() == 0) {
       return;
     }
+  }
+}
+
+bool DlsAllocator::has_unsealed_slabs() const {
+  if (active_slab_ != nullptr && !active_slab_->sealed) {
+    return true;
+  }
+  for (const auto& slab : slabs_) {
+    if (!slab->sealed) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool has_unsealed_dls_slabs() {
+  for (const DlsAllocator* alloc = g_allocator_list_head; alloc != nullptr;
+       alloc = alloc->next_registered_allocator()) {
+    if (alloc->has_unsealed_slabs()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void seal_all_dls_arenas() {
+  for (DlsAllocator* alloc = g_allocator_list_head; alloc != nullptr;
+       alloc = alloc->next_registered_allocator()) {
+    alloc->Seal();
   }
 }

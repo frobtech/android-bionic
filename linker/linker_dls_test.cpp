@@ -728,7 +728,12 @@ TEST(DlsAllocatorTest, SixteenKiBPageDensityZygoteForkSealDlcloseAndRollback) {
   EXPECT_EQ(kNumZygoteLibs, pre_seal_snaps[0].ref_count);
 
   const size_t sealed_cursor = pre_seal_snaps[0].cursor;
-  zygote_ns.dls_allocator().Seal();
+  EXPECT_TRUE(has_unsealed_dls_slabs());
+  do_android_seal_dls();
+  EXPECT_FALSE(has_unsealed_dls_slabs());
+  // Calling again when nothing is unsealed is a no-op.
+  do_android_seal_dls();
+  EXPECT_FALSE(has_unsealed_dls_slabs());
   const auto sealed_snaps = zygote_ns.dls_allocator().GetSlabSnapshots();
   ASSERT_EQ(1u, sealed_snaps.size());
   EXPECT_TRUE(sealed_snaps[0].sealed);

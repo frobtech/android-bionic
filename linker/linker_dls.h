@@ -119,6 +119,7 @@ class DlsAllocator {
 
   size_t slab_count() const { return slabs_.size(); }
   size_t active_allocation_count() const { return allocations_.size(); }
+  bool has_unsealed_slabs() const;
 
 #if defined(LINKER_DLS_TEST)
   std::vector<DlsSlabSnapshot> GetSlabSnapshots() const;
@@ -194,3 +195,9 @@ inline uintptr_t untag_dls_address(uintptr_t addr) {
 
 // Releases any PT_DLS slice owned by `si` during unload / teardown.
 void release_soinfo_dls(soinfo* si);
+
+// Reports whether any registered allocator has an unsealed slab (read-only).
+bool has_unsealed_dls_slabs();
+
+// Seals all namespace dls slabs (Zygote pre-fork() hook).
+void seal_all_dls_arenas();
