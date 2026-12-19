@@ -518,6 +518,8 @@ TEST(DlsAllocatorTest, StandaloneSlabPackingGuardsSealAndRelease) {
   EXPECT_EQ(3u, slabs[0].ref_count);
   const uintptr_t data_begin = slabs[0].data_base;
   const uintptr_t data_end = data_begin + slabs[0].data_capacity;
+  // A slab not carved from a caller reservation has room for later batches.
+  EXPECT_GE(slabs[0].data_capacity, kDlsMinSlabReservation);
 
   // Each slice is aligned, inside the slab's data, disjoint from the others,
   // and zero-filled until the prototype is copied in.
@@ -561,6 +563,9 @@ TEST(DlsAllocatorTest, StandaloneSlabPackingGuardsSealAndRelease) {
   EXPECT_NE(sealed[0].data_base, sealed[1].data_base);
   EXPECT_EQ(m0_bias, m0.si()->dls_bias());
   EXPECT_EQ(slabs[0].mapping_size, sealed[0].mapping_size);
+  // Sealing makes the untouched tail of the slab part of its trailing guard.
+  EXPECT_EQ(__builtin_align_up(sealed[0].cursor, page_size()), sealed[0].data_capacity);
+  EXPECT_TRUE(ProcMapsContainsVma(sealed[0].data_base + sealed[0].data_capacity, "", "---p"));
 
   // The sealed slab is unmapped, guards included, with its last slice.
   const uintptr_t map_start = sealed[0].mapping_base;

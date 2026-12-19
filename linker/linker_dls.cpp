@@ -226,6 +226,13 @@ DlsAllocator::Slab* DlsAllocator::CreateSlab(const std::vector<soinfo*>& ordered
 
   // Account for worst-case alignment padding when any segment requests p_align > gran.
   size_t required = std::max<size_t>(min_bytes, 1);
+  if (reserved_space == nullptr) {
+    // Reserve at least kDlsMinSlabReservation so that a run of small dlopen()
+    // batches shares one slab (one VMA) instead of creating one slab per batch.
+    // Pages past the cursor are never touched, so this costs address space but
+    // not memory. Seal() makes the unused tail inaccessible.
+    required = std::max(required, kDlsMinSlabReservation);
+  }
   for (soinfo* si : ordered_pending) {
     const size_t align = static_cast<size_t>(si->pt_dls()->p_align);
     if (align > gran) {
@@ -437,10 +444,35 @@ void DlsAllocator::Release(soinfo* si) {
 }
 
 void DlsAllocator::Seal() {
+  const size_t gran = effective_page_size();
   for (auto& slab : slabs_) {
+    if (!slab->sealed && !slab->mapped_by_caller) {
+      TrimSlabTail(slab.get(), gran);
+    }
     slab->sealed = true;
   }
   active_slab_ = nullptr;
+}
+
+void DlsAllocator::TrimSlabTail(Slab* slab, size_t gran) {
+  // A sealed slab never receives new slices, so the never-touched pages past its
+  // cursor (left by kDlsMinSlabReservation) become part of the trailing guard:
+  // PROT_NONE and unnamed. The mapping is kept whole, so the guards stay
+  // adjacent to the data and ReleaseSlabMapping() still unmaps exactly what
+  // CreateSlab() mapped.
+  const size_t used = __builtin_align_up(slab->cursor, gran);
+  if (used >= slab->data_capacity) {
+    return;
+  }
+  uint8_t* tail = slab->data_base + used;
+  const size_t tail_size = slab->data_capacity - used;
+  if (mprotect(tail, tail_size, PROT_NONE) != 0) {
+    LD_DEBUG(any, "couldn't trim %zu-byte dls slab tail in namespace \"%s\": %s", tail_size,
+             ns_name_.c_str(), strerror(errno));
+    return;
+  }
+  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, tail, tail_size, nullptr);
+  slab->data_capacity = used;
 }
 
 #if defined(LINKER_DLS_TEST)

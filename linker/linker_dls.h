@@ -45,6 +45,9 @@
 struct address_space_params;
 struct soinfo;
 
+// Minimum data capacity of a slab that is not carved from a caller reservation.
+inline constexpr size_t kDlsMinSlabReservation = 64 * 1024;
+
 #if defined(LINKER_DLS_TEST)
 struct DlsSlabSnapshot {
   uintptr_t mapping_base = 0;
@@ -156,6 +159,7 @@ class DlsAllocator {
                    address_space_params* reserved_space);
   void CommitIntoSlab(Slab* slab, const std::vector<PlannedSlice>& slices, size_t end_cursor);
   void ReleaseSlabMapping(Slab* slab);
+  void TrimSlabTail(Slab* slab, size_t gran);
   void UnmapSlab(Slab* slab);
 
   std::string ns_name_;
