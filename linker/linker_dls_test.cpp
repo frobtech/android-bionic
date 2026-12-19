@@ -26,6 +26,8 @@
  * SUCH DAMAGE.
  */
 
+#include "linker_dls.h"
+
 #if !defined(__LP64__)
 #error "linker-dls-tests targets 64-bit linker64 (compile_multilib: \"64\")"
 #endif
@@ -79,6 +81,86 @@ class ScopedTestSoinfo {
   alignas(soinfo) uint8_t storage_[sizeof(soinfo)];
   soinfo* si_;
 };
+
+class MiniRelocModule {
+ public:
+  MiniRelocModule(android_namespace_t* ns, const std::string& name, size_t filesz, size_t memsz,
+                  size_t align, uint8_t seed = 0x41)
+      : name_(name), proto_(filesz), si_(ns, name_.c_str()) {
+    for (size_t i = 0; i < filesz; ++i) {
+      proto_[i] = static_cast<uint8_t>(seed + (i * 13U));
+    }
+    memset(phdrs_, 0, sizeof(phdrs_));
+    phdrs_[0].p_type = PT_LOAD;
+    phdrs_[0].p_vaddr = 0;
+    phdrs_[0].p_filesz = std::max<size_t>(filesz, 1);
+    phdrs_[0].p_memsz = std::max<size_t>(filesz, 1);
+    phdrs_[0].p_flags = PF_R;
+    phdrs_[0].p_align = 4096;
+
+    phdrs_[1].p_type = PT_DLS;
+    phdrs_[1].p_vaddr = 0;
+    phdrs_[1].p_filesz = filesz;
+    phdrs_[1].p_memsz = memsz;
+    phdrs_[1].p_flags = PF_R;
+    phdrs_[1].p_align = align;
+
+    const ElfW(Addr) load_base = filesz > 0 ? reinterpret_cast<ElfW(Addr)>(proto_.data()) : 0x10000;
+    si_->phdr = phdrs_;
+    si_->phnum = 2;
+    si_->base = load_base;
+    si_->size = std::max<size_t>(filesz, 1);
+    si_->load_bias = load_base;
+    si_->set_pt_dls(&phdrs_[1]);
+  }
+
+  soinfo* si() { return si_.get(); }
+  const std::vector<uint8_t>& proto() const { return proto_; }
+  // The prototype stands in for read-only file contents; tests may rewrite it
+  // before the module is loaded.
+  std::vector<uint8_t>& mutable_proto() { return proto_; }
+
+ private:
+  std::string name_;
+  std::vector<uint8_t> proto_;
+  ElfW(Phdr) phdrs_[2];
+  ScopedTestSoinfo si_;
+};
+
+bool ProcMapsContainsVma(uintptr_t addr, const std::string& substring,
+                         const std::string& perms = "") {
+  std::ifstream ifs("/proc/self/maps");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    unsigned long start = 0;
+    unsigned long end = 0;
+    char perm_buf[8] = {};
+    if (sscanf(line.c_str(), "%lx-%lx %7s", &start, &end, perm_buf) >= 2) {
+      if (addr >= start && addr < end) {
+        if (!perms.empty() && std::string(perm_buf).find(perms) == std::string::npos) {
+          return false;
+        }
+        return substring.empty() || line.find(substring) != std::string::npos;
+      }
+    }
+  }
+  return false;
+}
+
+bool ProcMapsOverlapsRange(uintptr_t range_start, uintptr_t range_end) {
+  std::ifstream ifs("/proc/self/maps");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    unsigned long start = 0;
+    unsigned long end = 0;
+    if (sscanf(line.c_str(), "%lx-%lx", &start, &end) == 2) {
+      if (start < range_end && end > range_start) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 struct DecodeTestDsoImage {
   ElfW(Phdr) phdrs[4] = {};
@@ -394,4 +476,104 @@ TEST(DlsDecodeTest, PrelinkDynamicAndSymbolValidationWithoutEagerDynsymFaults) {
   img.dyns[6] = {DT_NULL, {0}};
   EXPECT_TRUE(RunPrelinkOnImage(&img, 2)) << linker_get_error_buffer();
   munmap(unmapped_symtab, pg);
+}
+
+// -----------------------------------------------------------------------------
+// DlsAllocator by itself: alignment, packing into one slab, VMA name, guard
+// pages, Seal(), and Release() reference counting.
+// -----------------------------------------------------------------------------
+TEST(DlsAllocatorTest, StandaloneSlabPackingGuardsSealAndRelease) {
+  DlsAllocator alloc("standalone_ns");
+
+  MiniRelocModule m0(&g_default_namespace, "libstandalone_a.so", /*filesz=*/5, /*memsz=*/13,
+                     /*align=*/0, 0x11);
+  MiniRelocModule m1(&g_default_namespace, "libstandalone_b.so", /*filesz=*/16, /*memsz=*/32,
+                     /*align=*/16, 0x22);
+  MiniRelocModule m2(&g_default_namespace, "libstandalone_c.so", /*filesz=*/24, /*memsz=*/80,
+                     /*align=*/64, 0x33);
+  MiniRelocModule m3(&g_default_namespace, "libstandalone_d.so", /*filesz=*/8, /*memsz=*/24,
+                     /*align=*/8, 0x44);
+  MiniRelocModule m_empty(&g_default_namespace, "libstandalone_empty.so", /*filesz=*/0,
+                          /*memsz=*/0, /*align=*/8, 0x55);
+  auto release_all = android::base::make_scope_guard([&] {
+    for (MiniRelocModule* m : {&m0, &m1, &m2, &m3}) {
+      alloc.Release(m->si());
+    }
+  });
+
+  ASSERT_TRUE(alloc.AllocateBatch({m0.si(), m1.si(), m2.si(), m_empty.si()},
+                                  /*deterministic=*/false));
+  EXPECT_EQ(1u, alloc.slab_count());
+  EXPECT_EQ(3u, alloc.active_allocation_count());
+  EXPECT_EQ(0u, m_empty.si()->dls_bias());
+
+  // A module that already has a slice is not given another.
+  const ElfW(Addr) m0_bias = m0.si()->dls_bias();
+  ASSERT_TRUE(alloc.AllocateBatch({m0.si()}, /*deterministic=*/false));
+  EXPECT_EQ(m0_bias, m0.si()->dls_bias());
+  EXPECT_EQ(3u, alloc.active_allocation_count());
+
+  const auto slabs = alloc.GetSlabSnapshots();
+  ASSERT_EQ(1u, slabs.size());
+  EXPECT_EQ(3u, slabs[0].ref_count);
+  const uintptr_t data_begin = slabs[0].data_base;
+  const uintptr_t data_end = data_begin + slabs[0].data_capacity;
+
+  // Each slice is aligned, inside the slab's data, disjoint from the others,
+  // and zero-filled until the prototype is copied in.
+  std::vector<std::pair<uintptr_t, size_t>> slices;
+  for (MiniRelocModule* m : {&m0, &m1, &m2}) {
+    const uintptr_t addr = untag_dls_address(m->si()->dls_bias());
+    const size_t align = std::max<size_t>(m->si()->pt_dls()->p_align, 1);
+    EXPECT_EQ(0u, addr % align) << m->si()->get_realpath();
+    EXPECT_GE(addr, data_begin);
+    EXPECT_LE(addr + m->si()->dls_size(), data_end);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(m->si()->dls_bias());
+    for (size_t i = 0; i < m->si()->dls_size(); ++i) {
+      EXPECT_EQ(0u, bytes[i]);
+    }
+    slices.emplace_back(addr, m->si()->dls_size());
+  }
+  std::sort(slices.begin(), slices.end());
+  for (size_t i = 1; i < slices.size(); ++i) {
+    EXPECT_GE(slices[i].first, slices[i - 1].first + slices[i - 1].second);
+  }
+
+  EXPECT_EQ("dls:standalone_ns", slabs[0].vma_name);
+  EXPECT_TRUE(ProcMapsContainsVma(data_begin, "[anon:dls:standalone_ns]", "rw"));
+  EXPECT_TRUE(ProcMapsContainsVma(slabs[0].mapping_base, "", "---p"));
+  EXPECT_TRUE(ProcMapsContainsVma(data_end, "", "---p"));
+  EXPECT_EXIT(
+      {
+        *reinterpret_cast<volatile uint8_t*>(data_begin - 1) = 1;
+        _exit(0);
+      },
+      ::testing::KilledBySignal(SIGSEGV), "");
+
+  // After Seal(), the next batch gets a new slab, and the sealed slab keeps its
+  // slices.
+  alloc.Seal();
+  ASSERT_TRUE(alloc.AllocateBatch({m3.si()}, /*deterministic=*/false));
+  const auto sealed = alloc.GetSlabSnapshots();
+  ASSERT_EQ(2u, sealed.size());
+  EXPECT_TRUE(sealed[0].sealed);
+  EXPECT_FALSE(sealed[1].sealed);
+  EXPECT_NE(sealed[0].data_base, sealed[1].data_base);
+  EXPECT_EQ(m0_bias, m0.si()->dls_bias());
+  EXPECT_EQ(slabs[0].mapping_size, sealed[0].mapping_size);
+
+  // The sealed slab is unmapped, guards included, with its last slice.
+  const uintptr_t map_start = sealed[0].mapping_base;
+  const uintptr_t map_end = map_start + sealed[0].mapping_size;
+  alloc.Release(m0.si());
+  EXPECT_EQ(0u, m0.si()->dls_bias());
+  alloc.Release(m1.si());
+  EXPECT_EQ(1u, alloc.GetSlabSnapshots()[0].ref_count);
+  EXPECT_TRUE(ProcMapsOverlapsRange(map_start, map_end));
+  alloc.Release(m2.si());
+  EXPECT_EQ(1u, alloc.slab_count());
+  EXPECT_FALSE(ProcMapsOverlapsRange(map_start, map_end));
+  alloc.Release(m3.si());
+  EXPECT_EQ(0u, alloc.slab_count());
+  EXPECT_EQ(0u, alloc.active_allocation_count());
 }
